@@ -1,16 +1,7 @@
 package com.novaime.android.ui.topbar
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -100,12 +91,13 @@ import com.novaime.android.settings.NovaSettings
 import com.novaime.android.settings.OneHandedMode
 import com.novaime.android.settings.ToolbarAction
 
+const val RAW_KEYSTROKE_BAR_HEIGHT_DP = 22
+
 /**
  * Nova 顶部候选与功能区：
- * - 输入状态下在 44dp 候选栏上方平滑展开一行 22dp 的「原始按键组合条」（参考 Gboard 对比视频），
- *   清楚展示用户敲下的全拼/双拼编码，且点击任意编码段即可直接原地改拼音纠错。
- * - 空闲状态下移除了多余的「收回输入法」按钮（由系统原生左下角 `v` 承担），保留清爽实用的工具入口。
- * - 符号页下顶栏自动切换为高频常用符号快捷条。
+ * - 顶部预留恒定 22dp 透明/编码槽位（绝不做 expandVertically/shrinkVertically 高度动画），
+ *   彻底杜绝输入启停时键盘物理高度跳动与键帽抖动；
+ * - 44dp 主顶栏原地瞬时切换待输出/选词/原位改拼音/功能栏（效仿 Gboard 零拖沓切换动画）。
  */
 @Composable
 fun NovaTopBar(
@@ -136,7 +128,8 @@ fun NovaTopBar(
 
         when (val directive = uiState.scrollDirective) {
             is ScrollDirective.AutoScrollToEnd -> {
-                stagingListState.animateScrollToItem(lastIdx)
+                // 连续打字时直接定位末尾，避免高频重叠滚动动画造成顶栏微颤
+                stagingListState.scrollToItem(lastIdx)
             }
             is ScrollDirective.KeepAnchor -> {
                 val safeIdx = directive.savedScrollIndex.coerceIn(0, lastIdx)
@@ -156,32 +149,29 @@ fun NovaTopBar(
     }
 
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(cs.surfaceContainerLow)
+        modifier = modifier.fillMaxWidth()
     ) {
-        // 原始按键组合条（仅在输入中平滑滑出 22dp，参考 Gboard 顶部拼音条，点击任意编码段可立即纠错）
-        AnimatedVisibility(
-            visible = uiState.hasComposingContent && uiState.chunks.isNotEmpty(),
-            enter = expandVertically(
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow)
-            ) + fadeIn(tween(90)),
-            exit = shrinkVertically(
-                animationSpec = spring(stiffness = Spring.StiffnessMedium)
-            ) + fadeOut(tween(70))
+        // 恒定 22dp 原始按键组合槽位（空闲时透明穿透不占宿主内容区，输入时原地出现，键盘物理高度 0px 变化！）
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(RAW_KEYSTROKE_BAR_HEIGHT_DP.dp)
         ) {
-            RawKeystrokeBar(
-                chunks = uiState.chunks,
-                focusedChunkIndex = focusedChunkIdx,
-                onTapChunkRaw = onRawCodeChunkTapped
-            )
+            if (uiState.hasComposingContent && uiState.chunks.isNotEmpty()) {
+                RawKeystrokeBar(
+                    chunks = uiState.chunks,
+                    focusedChunkIndex = focusedChunkIdx,
+                    onTapChunkRaw = onRawCodeChunkTapped
+                )
+            }
         }
 
-        // 44dp 主顶栏（原地变形切换）
+        // 44dp 主顶栏（原地瞬时切换，零动画抖动）
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(44.dp)
+                .background(cs.surfaceContainerLow)
         ) {
             val isSymbolModeIdle = uiState.topBarMode == TopBarMode.Idle &&
                 (uiState.keyboardPage == KeyboardPage.SYMBOLS_PRIMARY ||
@@ -193,60 +183,43 @@ fun NovaTopBar(
                     onSymbol = onQuickSymbol
                 )
             } else {
-                AnimatedContent(
-                    targetState = uiState.topBarMode,
-                    transitionSpec = {
-                        fadeIn(animationSpec = tween(durationMillis = 105)) togetherWith
-                            fadeOut(animationSpec = tween(durationMillis = 80))
-                    },
-                    contentKey = { mode ->
-                        when (mode) {
-                            TopBarMode.Idle -> "idle"
-                            TopBarMode.Staging -> "staging"
-                            is TopBarMode.CandidateSelect -> "select"
-                            is TopBarMode.PinyinEdit -> "pinyin_edit"
-                        }
-                    },
-                    label = "NovaTopBarMorph"
-                ) { mode ->
-                    when (mode) {
-                        TopBarMode.Idle -> IdleToolbar(
-                            actions = settings.toolbarActions,
-                            activePage = uiState.keyboardPage,
-                            oneHandedMode = settings.oneHandedMode,
-                            floatingMode = settings.floatingMode,
-                            onAction = onToolbarAction,
-                            onToggleQuickSettings = onToggleQuickSettings
-                        )
+                when (val mode = uiState.topBarMode) {
+                    TopBarMode.Idle -> IdleToolbar(
+                        actions = settings.toolbarActions,
+                        activePage = uiState.keyboardPage,
+                        oneHandedMode = settings.oneHandedMode,
+                        floatingMode = settings.floatingMode,
+                        onAction = onToolbarAction,
+                        onToggleQuickSettings = onToggleQuickSettings
+                    )
 
-                        TopBarMode.Staging -> StagingBarContent(
-                            chunks = uiState.chunks,
-                            listState = stagingListState,
-                            settings = settings,
-                            refreshedFromIndex = uiState.refreshedFromIndex,
-                            refreshToken = uiState.refreshToken,
-                            onChunkClicked = onChunkClicked,
-                            onOverflowLowConfidenceClicked = onOverflowLowConfidenceClicked
-                        )
+                    TopBarMode.Staging -> StagingBarContent(
+                        chunks = uiState.chunks,
+                        listState = stagingListState,
+                        settings = settings,
+                        refreshedFromIndex = uiState.refreshedFromIndex,
+                        refreshToken = uiState.refreshToken,
+                        onChunkClicked = onChunkClicked,
+                        onOverflowLowConfidenceClicked = onOverflowLowConfidenceClicked
+                    )
 
-                        is TopBarMode.CandidateSelect -> CandidateSelectBarContent(
-                            chunks = uiState.chunks,
-                            chunkIndex = mode.chunkIndex,
-                            onExitSelection = onExitSelection,
-                            onAnchorWordClicked = onAnchorWordClicked,
-                            onAdjustBoundary = onAdjustBoundary,
-                            onCandidateSelected = onCandidateSelected
-                        )
+                    is TopBarMode.CandidateSelect -> CandidateSelectBarContent(
+                        chunks = uiState.chunks,
+                        chunkIndex = mode.chunkIndex,
+                        onExitSelection = onExitSelection,
+                        onAnchorWordClicked = onAnchorWordClicked,
+                        onAdjustBoundary = onAdjustBoundary,
+                        onCandidateSelected = onCandidateSelected
+                    )
 
-                        is TopBarMode.PinyinEdit -> PinyinEditBarContent(
-                            chunks = uiState.chunks,
-                            mode = mode,
-                            onBackToCandidates = onExitPinyinEditToCandidates,
-                            onSetCursor = onSetPinyinCursor,
-                            onMoveCursor = onMovePinyinCursor,
-                            onConfirm = onExitSelection
-                        )
-                    }
+                    is TopBarMode.PinyinEdit -> PinyinEditBarContent(
+                        chunks = uiState.chunks,
+                        mode = mode,
+                        onBackToCandidates = onExitPinyinEditToCandidates,
+                        onSetCursor = onSetPinyinCursor,
+                        onMoveCursor = onMovePinyinCursor,
+                        onConfirm = onExitSelection
+                    )
                 }
             }
         }
@@ -269,7 +242,7 @@ private fun RawKeystrokeBar(
     LaunchedEffect(chunks.size, focusedChunkIndex) {
         val target = focusedChunkIndex ?: chunks.lastIndex
         if (target in chunks.indices) {
-            rawListState.animateScrollToItem(target)
+            rawListState.scrollToItem(target)
         }
     }
 
@@ -277,7 +250,8 @@ private fun RawKeystrokeBar(
         state = rawListState,
         modifier = Modifier
             .fillMaxWidth()
-            .height(22.dp)
+            .height(RAW_KEYSTROKE_BAR_HEIGHT_DP.dp)
+            .clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp))
             .background(cs.surfaceContainerLow)
             .padding(horizontal = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -534,8 +508,8 @@ private fun StagingChunkItem(
 
     LaunchedEffect(refreshToken, shouldFadeRefresh) {
         if (shouldFadeRefresh && refreshToken > 0L) {
-            fadeAlpha.snapTo(0.32f)
-            fadeAlpha.animateTo(1f, animationSpec = tween(durationMillis = 160))
+            fadeAlpha.snapTo(0.80f)
+            fadeAlpha.animateTo(1f, animationSpec = tween(durationMillis = 80))
         } else {
             fadeAlpha.snapTo(1f)
         }

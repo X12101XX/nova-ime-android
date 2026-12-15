@@ -54,11 +54,15 @@ import com.novaime.android.state.InlineSpanPalette
 import com.novaime.android.state.NovaImeStateMachine
 import com.novaime.android.ui.keyboard.NovaKeyboardSurface
 import com.novaime.android.ui.theme.NovaImeTheme
+import com.novaime.android.ui.topbar.RAW_KEYSTROKE_BAR_HEIGHT_DP
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * Nova 星语输入法 Android 系统 IME 服务（v0.3）。
@@ -250,6 +254,15 @@ class NovaInputMethodService : InputMethodService() {
                 clipboardStore.setHistoryEnabled(s.clipboardHistoryEnabled)
             }
         }
+        // 仅在「空闲 <-> 输入中」边界切换顶部 22dp 原始码槽位的点击穿透属性，不触发键盘物理高度变化
+        serviceScope.launch(Dispatchers.Main) {
+            stateMachine.uiState
+                .map { it.hasComposingContent && it.chunks.isNotEmpty() }
+                .distinctUntilChanged()
+                .collect {
+                    rootContainerView?.requestLayout()
+                }
+        }
         modelManager.ensureInitializedAsync()
         imeLifecycleOwner.onCreate()
     }
@@ -406,6 +419,21 @@ class NovaInputMethodService : InputMethodService() {
             }
             outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
             outInsets.touchableRegion.set(floatingCardWindowRect)
+        } else {
+            // 停靠模式：把顶部恒定 22dp 原始码槽位排除在宿主内容区之外（与 Gboard 顶栏拼音条完全一致）：
+            // 1. 键盘物理高度与宿主 App 布局 0px 变化，彻底杜绝打字颤动；
+            // 2. 空闲时该 22dp 透明槽位自动点击穿透给宿主 App，输入时立即可点击纠错！
+            val rawSlotPx = (RAW_KEYSTROKE_BAR_HEIGHT_DP * resources.displayMetrics.density).roundToInt()
+            outInsets.contentTopInsets += rawSlotPx
+            outInsets.visibleTopInsets += rawSlotPx
+            val hasRawBar = ::stateMachine.isInitialized &&
+                stateMachine.uiState.value.hasComposingContent &&
+                stateMachine.uiState.value.chunks.isNotEmpty()
+            outInsets.touchableInsets = if (hasRawBar) {
+                Insets.TOUCHABLE_INSETS_FRAME
+            } else {
+                Insets.TOUCHABLE_INSETS_CONTENT
+            }
         }
     }
 

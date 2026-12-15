@@ -1,19 +1,11 @@
 package com.novaime.android.ui.keyboard
 
 import android.content.res.Configuration
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -214,10 +206,9 @@ fun NovaKeyboardSurface(
         0.dp
     }
 
-    // 数学上严格保证键区零溢出（覆盖竖屏 192dp、横屏 184dp、数字行开启以及 22dp 原始码条展开全部边界！）
-    val rawCodeBarHeightDp = if (uiState.hasComposingContent && uiState.chunks.isNotEmpty()) 22f else 0f
-    val topBarTotalDp = 44f + rawCodeBarHeightDp
-    val keysBoxHeightDp = (activeTotalHeightDp - topBarTotalDp).coerceAtLeast(116f)
+    // 键盘物理高度 100% 锁定：绝不随 hasComposingContent 开关改变键区高度或压缩键帽！
+    // 顶部 22dp 原始码槽位独立常驻（由 NovaTopBar 恒定占位），彻底根治输入时的物理高度跳动与颤动！
+    val keysBoxHeightDp = (activeTotalHeightDp - 44f).coerceAtLeast(116f)
     val hasNumberRow = settings.showNumberRow && uiState.keyboardPage == KeyboardPage.ALPHA
     val keyAreaRows = if (hasNumberRow) 5 else 4
 
@@ -325,7 +316,7 @@ fun NovaKeyboardSurface(
         }
     }
 
-    val coreKeyboardBody: @Composable (Modifier) -> Unit = { containerMod ->
+    val coreKeyboardBody: @Composable (Modifier, Dp) -> Unit = { containerMod, innerHorizontalInset ->
         Box(
             modifier = containerMod
                 .onGloballyPositioned { coords ->
@@ -335,7 +326,7 @@ fun NovaKeyboardSurface(
                 }
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                // 顶栏（含输入中自动展开的 22dp 原始按键组合条 + 44dp 待输出/选词/功能栏）
+                // 顶栏（恒定 22dp 顶部原始码槽位 + 44dp 待输出/选词/功能栏）
                 NovaTopBar(
                     uiState = uiState,
                     settings = settings,
@@ -449,13 +440,14 @@ fun NovaKeyboardSurface(
                     }
                 )
 
-                // 主按键区（固定用户设定高度，不因顶栏展开拼音行而跳动或缩放）
+                // 主按键区（物理高度 100% 锁定，绝不因顶栏展开拼音行而跳动或缩放）
                 val oneHanded = if (isLandscape || useFloating) OneHandedMode.OFF else settings.oneHandedMode
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(keysBoxHeight)
-                        .padding(horizontal = 4.dp, vertical = verticalPadding),
+                        .background(cs.surfaceContainerLow)
+                        .padding(horizontal = 4.dp + innerHorizontalInset, vertical = verticalPadding),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (oneHanded == OneHandedMode.RIGHT) {
@@ -466,22 +458,14 @@ fun NovaKeyboardSurface(
                         )
                     }
 
-                    AnimatedContent(
-                        targetState = uiState.keyboardPage,
-                        transitionSpec = {
-                            (fadeIn(tween(95)) + scaleIn(
-                                initialScale = 0.98f,
-                                animationSpec = spring(stiffness = Spring.StiffnessMedium)
-                            )) togetherWith fadeOut(tween(65))
-                        },
-                        modifier = Modifier.weight(1f),
-                        label = "KeyboardPageTransition"
-                    ) { page ->
-                        Column(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(rowSpacing)
-                        ) {
-                            when (page) {
+                    // 效仿 Gboard：键盘页面之间零过渡动画直接瞬切，干净利落无拖沓颤动！
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(rowSpacing)
+                    ) {
+                        when (val page = uiState.keyboardPage) {
                                 KeyboardPage.ALPHA -> AlphaKeyboardRows(
                                     inputMode = uiState.inputMode,
                                     shiftState = uiState.shiftState,
@@ -609,7 +593,6 @@ fun NovaKeyboardSurface(
                                     onBackToAlpha = onBackToAlphaAction
                                 )
                             }
-                        }
                     }
 
                     if (oneHanded == OneHandedMode.LEFT) {
@@ -707,7 +690,7 @@ fun NovaKeyboardSurface(
                         .background(cs.surfaceContainerLow)
                         .border(1.dp, cs.outlineVariant.copy(alpha = 0.65f), floatingShape)
                 ) {
-                    coreKeyboardBody(Modifier.fillMaxWidth())
+                    coreKeyboardBody(Modifier.fillMaxWidth(), 0.dp)
 
                     // Gboard 同款悬浮窗口底部手柄栏：左侧一键停靠 · 中间自由拖拽移动 · 右下角缩放宽高
                     FloatingKeyboardHandleBar(
@@ -745,16 +728,13 @@ fun NovaKeyboardSurface(
                 }
             }
         } else {
-            // 标准停靠模式（横屏自动对称避让挖孔屏与侧边安全区，底部严格避让 Android 15 原生导航栏）
+            // 标准停靠模式（外层透明以便顶部 22dp 原始码槽位在空闲时透出宿主 App，44dp 顶栏起满宽填充底色）
             Column(
-                modifier = modifier
-                    .fillMaxWidth()
-                    .background(cs.surfaceContainerLow)
+                modifier = modifier.fillMaxWidth()
             ) {
                 coreKeyboardBody(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = dockedSymmetricHorizontalPadding)
+                    Modifier.fillMaxWidth(),
+                    dockedSymmetricHorizontalPadding
                 )
 
                 // 用户自定义底距抬升偏移
@@ -2121,21 +2101,11 @@ private fun LetterKeyCap(
     val pressedBg = cs.surfaceContainerHigh
     val shape = RoundedCornerShape(8.dp)
 
-    // 按下 0ms 瞬时变色、松手 75ms 丝滑回退底色（对齐 Gboard 零 Ripple 灵动回弹）
+    // 按下 0ms 瞬时变色、松手 65ms 丝滑回退底色（效仿 Gboard：取消键帽缩放抖动，零 Ripple 稳重利落）
     val bgColor by animateColorAsState(
         targetValue = if (pressed) pressedBg else normalBg,
-        animationSpec = if (pressed) snap() else tween(durationMillis = 75, easing = FastOutSlowInEasing),
+        animationSpec = if (pressed) snap() else tween(durationMillis = 65, easing = FastOutSlowInEasing),
         label = "KeyBgDecay"
-    )
-    // 克制微缩放触感：按下 0.965x 紧致贴合，松手 85ms 轻盈回弹
-    val pressScale by animateFloatAsState(
-        targetValue = if (pressed) 0.965f else 1f,
-        animationSpec = if (pressed) {
-            tween(durationMillis = 36, easing = FastOutSlowInEasing)
-        } else {
-            tween(durationMillis = 85, easing = FastOutSlowInEasing)
-        },
-        label = "KeyPressScale"
     )
 
     Box(
@@ -2147,10 +2117,6 @@ private fun LetterKeyCap(
                 bounds.widthPx = w
                 bounds.centerXInRoot = pos.x + w / 2f
                 bounds.topYInRoot = pos.y
-            }
-            .graphicsLayer {
-                scaleX = pressScale
-                scaleY = pressScale
             }
             .clip(shape)
             .background(bgColor)
@@ -2291,26 +2257,13 @@ private fun FunctionKeyCap(
     var pressed by remember { mutableStateOf(false) }
     val bgColor by animateColorAsState(
         targetValue = if (pressed) pressedColor else normalColor,
-        animationSpec = if (pressed) snap() else tween(durationMillis = 75, easing = FastOutSlowInEasing),
+        animationSpec = if (pressed) snap() else tween(durationMillis = 65, easing = FastOutSlowInEasing),
         label = "FuncBgDecay"
-    )
-    val pressScale by animateFloatAsState(
-        targetValue = if (pressed) 0.965f else 1f,
-        animationSpec = if (pressed) {
-            tween(durationMillis = 36, easing = FastOutSlowInEasing)
-        } else {
-            tween(durationMillis = 85, easing = FastOutSlowInEasing)
-        },
-        label = "FuncPressScale"
     )
 
     Box(
         modifier = modifier
             .height(height)
-            .graphicsLayer {
-                scaleX = pressScale
-                scaleY = pressScale
-            }
             .clip(shape)
             .background(bgColor)
             .semantics(mergeDescendants = true) {
@@ -2357,22 +2310,13 @@ private fun BackspaceKeyCap(
     var pressed by remember { mutableStateOf(false) }
     val bgColor by animateColorAsState(
         targetValue = if (pressed) cs.surfaceContainerHigh else cs.secondaryContainer,
-        animationSpec = if (pressed) snap() else tween(durationMillis = 75, easing = FastOutSlowInEasing),
+        animationSpec = if (pressed) snap() else tween(durationMillis = 65, easing = FastOutSlowInEasing),
         label = "BackspaceBgDecay"
-    )
-    val pressScale by animateFloatAsState(
-        targetValue = if (pressed) 0.965f else 1f,
-        animationSpec = if (pressed) tween(36) else tween(85, easing = FastOutSlowInEasing),
-        label = "BackspacePressScale"
     )
 
     Box(
         modifier = modifier
             .height(height)
-            .graphicsLayer {
-                scaleX = pressScale
-                scaleY = pressScale
-            }
             .clip(CircleShape)
             .background(bgColor)
             .semantics(mergeDescendants = true) {
@@ -2450,22 +2394,13 @@ private fun SpacebarKeyCap(
     }
     val bgColor by animateColorAsState(
         targetValue = targetBg,
-        animationSpec = if (pressed) snap() else tween(durationMillis = 75, easing = FastOutSlowInEasing),
+        animationSpec = if (pressed) snap() else tween(durationMillis = 65, easing = FastOutSlowInEasing),
         label = "SpaceBgDecay"
-    )
-    val pressScale by animateFloatAsState(
-        targetValue = if (pressed) 0.985f else 1f,
-        animationSpec = if (pressed) tween(36) else tween(85, easing = FastOutSlowInEasing),
-        label = "SpacePressScale"
     )
 
     Box(
         modifier = modifier
             .height(height)
-            .graphicsLayer {
-                scaleX = pressScale
-                scaleY = pressScale
-            }
             .clip(CircleShape)
             .background(bgColor)
             .semantics(mergeDescendants = true) {
