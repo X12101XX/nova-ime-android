@@ -47,7 +47,13 @@ data class Chunk(
     /** 重解码代次，用于仅对右侧刷新的词块触发轻量淡入动画。 */
     val decodeGeneration: Long = 0L,
     /** 是否已经过 Stage-2 神经网络精排（用于续写前缀稳定器，防止新打字时回退至粗糙的 Stage-1 句意）。 */
-    val isNeuralRefined: Boolean = false
+    val isNeuralRefined: Boolean = false,
+    /**
+     * 当前词块解码时实际采用的规范全拼音节（空格分隔，如 `xi an`）。
+     * 全拼存在 `xian = xian / xi an`、`fangan = fang an / fan gan` 等切分歧义；
+     * 后续 Stage-2 字符级 Beam 必须沿用解码器选定的切分，不能重新做贪心最长匹配。
+     */
+    val canonicalPinyin: String? = null
 )
 
 /**

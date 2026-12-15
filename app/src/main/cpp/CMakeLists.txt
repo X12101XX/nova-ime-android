@@ -20,7 +20,10 @@ set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 # Build baseline ggml with portable ARMv8.0-a (zero SIGILL on Cortex-A53 / ARMv8.0 / 8.1 devices!)
 set(GGML_CPU_ARM_ARCH "armv8-a" CACHE STRING "" FORCE)
-set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
+# Desktop Nova builds with GGML_LLAMAFILE=ON. Its NEON (baseline) and dotprod/fp16
+# (ARMv8.2+ library) tinyBLAS GEMM kernels are the main reason Transformer matmuls are
+# fast on phones; disabling it leaves only the generic ggml matmul path.
+set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
 set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)

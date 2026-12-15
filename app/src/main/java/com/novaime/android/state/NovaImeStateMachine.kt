@@ -70,6 +70,15 @@ class NovaImeStateMachine(
     private var lastSpaceCommitTimeMs: Long = 0L
     @Volatile
     private var isPasswordFieldSession: Boolean = false
+    /**
+     * 本轮组合开始前的已上屏上下文。
+     *
+     * 注意：Android 的 `InputConnection.getTextBeforeCursor()` 会把当前正在组合的预编辑文本也算进去
+     * （例如已经显示成「今天」的 `jintian`）。如果每次按键都把它当作模型上下文，模型会看到
+     * 「今天 + jintian」，既重复当前句子又会一字一换地刷新上下文，导致 TreeLM 的增量 KV-Cache
+     * 每键失效、准确率和速度同时下降。上下文只在本轮组合开始时读取一次，并在组合期间保持不变。
+     */
+    private var cachedContextBeforeCursor: String? = null
 
     private val _uiState = MutableStateFlow(
         ImeUiState(engineLabel = engine.engineName)
@@ -148,10 +157,27 @@ class NovaImeStateMachine(
 
     private fun currentEngineOptions(contextBefore: String = ""): EngineOptions {
         val s = settingsProvider()
-        val ctx = contextBefore.ifEmpty { runCatching { hostPort.getTextBeforeCursor(24) }.getOrDefault("") }
+        val state = _uiState.value
+        val ctx = when {
+            contextBefore.isNotEmpty() -> contextBefore
+            !state.hasComposingContent || cachedContextBeforeCursor == null -> {
+                val hostText = runCatching {
+                    hostPort.getTextBeforeCursor(ENGINE_CONTEXT_CHARS + state.composedSentence.length)
+                }.getOrDefault("")
+                val composed = state.composedSentence
+                // 兜底：某些宿主/测试桩不会把组合文本从 getTextBeforeCursor 中剔除。
+                val committed = if (composed.isNotEmpty() && hostText.endsWith(composed)) {
+                    hostText.dropLast(composed.length)
+                } else {
+                    hostText
+                }
+                committed.takeLast(ENGINE_CONTEXT_CHARS).also { cachedContextBeforeCursor = it }
+            }
+
+            else -> cachedContextBeforeCursor!!
+        }
         return EngineOptions(
             pinyinScheme = s.pinyinScheme,
-            fuzzyPinyin = s.fuzzyPinyin,
             contextBeforeCursor = ctx
         )
     }
@@ -929,5 +955,10 @@ class NovaImeStateMachine(
         } else {
             hostPort.setComposingChunks(state.chunks, enableSpans = settings.inlineConfidenceSpans)
         }
+    }
+
+    private companion object {
+        /** 与电脑端 `nova_lm/context: 30` 对齐的上下文字符数。 */
+        const val ENGINE_CONTEXT_CHARS = 30
     }
 }

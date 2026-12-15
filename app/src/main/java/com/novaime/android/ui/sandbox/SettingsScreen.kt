@@ -422,13 +422,6 @@ private fun LanguageSettingsPage(
     )
 
     SwitchPreferenceRow(
-        title = "模糊音容错",
-        subtitle = "支持 zh/z、ch/c、sh/s、n/l、an/ang、en/eng、in/ing 容错匹配",
-        checked = settings.fuzzyPinyin,
-        onCheckedChange = { v -> settingsRepo.update { it.copy(fuzzyPinyin = v) } }
-    )
-
-    SwitchPreferenceRow(
         title = "英文双击空格输入句号",
         subtitle = "英文模式下快速双击空格自动输出「. 」",
         checked = settings.doubleSpacePeriod,

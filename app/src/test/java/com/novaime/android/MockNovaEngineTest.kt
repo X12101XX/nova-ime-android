@@ -1,7 +1,6 @@
 package com.novaime.android
 
 import com.novaime.android.engine.BoundaryDirection
-import com.novaime.android.engine.EngineOptions
 import com.novaime.android.engine.MockNovaEngine
 import com.novaime.android.model.ChunkConfidence
 import org.junit.Assert.assertEquals
@@ -88,11 +87,4 @@ class MockNovaEngineTest {
         assertEquals("星语输入法", fixed.chunks.joinToString("") { it.text })
     }
 
-    @Test
-    fun `fuzzy pinyin expands candidates when enabled`() {
-        val strict = engine.decodeSentence("su", options = EngineOptions(fuzzyPinyin = false))
-        val fuzzy = engine.decodeSentence("su", options = EngineOptions(fuzzyPinyin = true))
-        assertTrue(fuzzy.chunks.first().candidates.size >= strict.chunks.first().candidates.size)
-        assertTrue(fuzzy.chunks.first().candidates.any { it.text == "书" || it.text == "输" })
-    }
 }
