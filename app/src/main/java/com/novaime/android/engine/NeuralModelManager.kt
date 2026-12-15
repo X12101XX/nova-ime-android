@@ -344,8 +344,14 @@ class NeuralModelManager private constructor(context: Context) {
             statusMessage = "正在加载 ${effectiveTier.title}…"
         )
 
-        val charmapFile = extractBundledCharmapIfNeeded()
-        val ok = neuralLm.loadModel(targetFile, charmapFile, "${effectiveTier.id}:${effectiveTier.title}")
+        val charmapFile = extractBundledTextAssetIfNeeded("charmap.tsv", minBytes = 10_000L)
+        val rareFile = extractBundledTextAssetIfNeeded("nova_rare.txt", minBytes = 50_000L)
+        val ok = neuralLm.loadModel(
+            modelFile = targetFile,
+            charmapFile = charmapFile,
+            displayName = "${effectiveTier.id}:${effectiveTier.title}",
+            rareFile = rareFile
+        )
         val variantTag = NativeNeuralLm.activeNativeVariant
         _status.value = _status.value.copy(
             activeTier = effectiveTier,
@@ -368,19 +374,19 @@ class NeuralModelManager private constructor(context: Context) {
         }.getOrDefault(0L)
     }
 
-    private fun extractBundledCharmapIfNeeded(): File? {
-        val dst = File(modelsDir, "charmap.tsv")
-        if (dst.isFile && dst.length() > 10_000L) return dst
+    private fun extractBundledTextAssetIfNeeded(fileName: String, minBytes: Long): File? {
+        val dst = File(modelsDir, fileName)
+        if (dst.isFile && dst.length() > minBytes) return dst
         return runCatching {
-            val tmp = File(modelsDir, "charmap.tsv.tmp")
-            appContext.assets.open("nova_lm/charmap.tsv").use { input ->
+            val tmp = File(modelsDir, "$fileName.tmp")
+            appContext.assets.open("nova_lm/$fileName").use { input ->
                 FileOutputStream(tmp).use { output -> input.copyTo(output) }
             }
             if (dst.exists()) dst.delete()
             tmp.renameTo(dst)
             dst
         }.onFailure {
-            Log.e(TAG, "Failed extracting charmap.tsv", it)
+            Log.e(TAG, "Failed extracting $fileName", it)
         }.getOrNull()
     }
 

@@ -760,6 +760,7 @@ class TreeLM {
   }
 
   int size() const { return is_hybrid_ ? (int)hybrid_ctx_toks_.size() : (int)nodes_.size(); }
+  int cap() const { return cap_; }
   int max_pos() const { return is_hybrid_ ? hybrid_cap_ : npos_; }
 
   // Drop every node from `keep` on (their KV cells are reused).

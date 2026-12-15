@@ -383,39 +383,89 @@ class NovaSentenceEngine(
         reranker: NeuralSentenceReranker
     ): DecodeResult? {
         val aligned = alignChunksToZrmSyllables(currentChunks, options.pinyinScheme) ?: return null
-        if (aligned.size < 2) return null
+        val hasContext = options.contextBeforeCursor.isNotBlank()
+        val minSyllables = if (hasContext) 2 else 3
+        if (aligned.size < minSyllables) return null
 
         val zrmCodes = aligned.map { it.zrmCode }
         val lockedChars = aligned.map { it.lockedChar }
-        val contextBefore = options.contextBeforeCursor.takeLast(20)
+        val contextBefore = options.contextBeforeCursor.takeLast(30)
+        val stage1Text = currentChunks.joinToString("") { it.text }
+        val extraCandidates = collectStage1ExtraCandidates(
+            cleanRaw = cleanRaw,
+            currentChunks = currentChunks,
+            aligned = aligned,
+            stage1Text = stage1Text,
+            options = options
+        )
 
-        val beams = reranker.beamDecode(
+        val rawBeams = reranker.beamDecodeWithCandidates(
             contextBefore = contextBefore,
             zrmCodes = zrmCodes,
             lockedChars = lockedChars,
-            beamWidth = 12
+            extraCandidates = extraCandidates,
+            beamWidth = 20
         ) ?: return null
 
-        val topBeam = beams.firstOrNull() ?: return null
-        if (topBeam.sentence.length != aligned.size) return null
+        val beams = rawBeams
+            .filter { it.sentence.length == aligned.size }
+            .map { hyp ->
+                val wordPenalty = store.wordReadingPenalty(hyp.sentence, zrmCodes, lockedChars)
+                if (wordPenalty == 0f) hyp else hyp.copy(logProb = hyp.logProb + wordPenalty)
+            }
+            .sortedByDescending { it.logProb }
+        if (beams.isEmpty()) return null
 
-        // 计算 Top-8 GPT-2 路径的 Softmax 概率权重（用于与电脑端一致的词块置信度/不确定度计算）
+        // 计算合并候选（GPT-2 Beam + Stage-1 词库整句）的 Softmax 概率权重
         val maxLp = beams.maxOf { it.logProb }
         val weights = beams.map { kotlin.math.exp((it.logProb - maxLp).toDouble()) }
         val weightSum = weights.sum().coerceAtLeast(1e-9)
         val beamProbs = weights.map { it / weightSum }
 
-        // 对 GPT-2 字符级最优整句按 191k 词库切分为自然可读的词块（保留用户已锁定词块边界，并做前文抗抖动滞回）
-        val gen = genCounter.incrementAndGet()
-        val stage1Text = currentChunks.joinToString("") { it.text }
+        var chosenSentence = beams.first().sentence
+
+        // 对齐电脑端抗抖动记忆：若已存在整句级兼容候选与前序已精排前缀一致且概率差距微弱（< 0.18），保持整句连贯稳定
         val prevNeuralChars = extractPreviousNeuralCharMap(currentChunks, aligned.size)
+        val settledEnd = findSettledNeuralPrefixEnd(prevNeuralChars, aligned, aligned.size)
+        if (settledEnd >= 2) {
+            val settledPrefix = buildString(settledEnd) {
+                for (k in 0 until settledEnd) append(prevNeuralChars[k]!!)
+            }
+            if (!chosenSentence.startsWith(settledPrefix)) {
+                val topProb = beamProbs.first()
+                val memIdx = beams.indexOfFirst { it.sentence.startsWith(settledPrefix) }
+                if (memIdx > 0 && (topProb - beamProbs[memIdx]) < 0.18) {
+                    chosenSentence = beams[memIdx].sentence
+                }
+            }
+        }
+
+        // 对齐电脑端「的/地/得」规则：句末 de 暂保「的」；最后 3 字内非句末 de 按不对称阈值裁决
+        chosenSentence = applyDeParticleRules(
+            chosenSentence = chosenSentence,
+            stage1Text = stage1Text,
+            zrmCodes = zrmCodes,
+            lockedChars = lockedChars,
+            beams = beams
+        )
+
+        // 对齐电脑端 tail_real_word_guard / mid_scatter_guard：防止未打完句尾的真实词库词被散字拼写误改
+        chosenSentence = applyRealWordScatterGuard(
+            chosenSentence = chosenSentence,
+            currentChunks = currentChunks,
+            stage1Text = stage1Text,
+            aligned = aligned,
+            beams = beams,
+            beamProbs = beamProbs
+        )
+
+        val gen = genCounter.incrementAndGet()
         val resegmented = resegmentBeamIntoChunks(
-            topSentence = topBeam.sentence,
+            topSentence = chosenSentence,
             beams = beams,
             beamProbs = beamProbs,
             aligned = aligned,
             stage1Text = stage1Text,
-            prevNeuralChars = prevNeuralChars,
             options = options,
             gen = gen
         )
@@ -436,6 +486,205 @@ class NovaSentenceEngine(
             chunks = withFlags,
             redecodedFromIndex = if (firstDiffIdx != null || lengthChanged) (firstDiffIdx ?: 0) else null
         )
+    }
+
+    private fun findSettledNeuralPrefixEnd(
+        prevNeuralChars: Array<Char?>,
+        aligned: List<AlignedSyllable>,
+        totalSyllables: Int
+    ): Int {
+        val maxSettled = totalSyllables - 2
+        if (maxSettled < 2) return 0
+        var end = 0
+        while (end < maxSettled && prevNeuralChars[end] != null) {
+            end++
+        }
+        // 只保留到最后非锁定位置即可
+        while (end > 0 && aligned[end - 1].isUserLocked) {
+            end--
+        }
+        return end
+    }
+
+    private fun collectStage1ExtraCandidates(
+        cleanRaw: String,
+        currentChunks: List<Chunk>,
+        aligned: List<AlignedSyllable>,
+        stage1Text: String,
+        options: EngineOptions
+    ): List<String> {
+        val n = aligned.size
+        val out = LinkedHashSet<String>(10)
+        if (stage1Text.length == n) {
+            out.add(stage1Text)
+        }
+
+        // 若无手动锁词，从 Stage-1 束搜索收集 Top-5 多样化整句与 GPT-2 同台竞争
+        if (!currentChunks.any { it.isLocked }) {
+            val endBeams = if (options.pinyinScheme.isShuangpin) {
+                val table = store.shuangpinTable(options.pinyinScheme)
+                if (table != null) {
+                    val tokens = table.decodeStream(cleanRaw)
+                    val nodes = tokens.map { tok ->
+                        SyllableNode(
+                            rawText = tok.code,
+                            rawRange = tok.rawRange,
+                            canonicalSyllables = tok.syllables,
+                            isIncomplete = !tok.isComplete
+                        )
+                    }
+                    solveViterbiBeamsOverNodes(nodes, extractLastWordFromContext(options.contextBeforeCursor), options)
+                } else emptyList()
+            } else {
+                solveQuanpinBeams(cleanRaw, 0, extractLastWordFromContext(options.contextBeforeCursor), options)
+            }
+
+            endBeams.sortedByDescending { it.score }
+                .asSequence()
+                .map { beamToSentence(it) }
+                .filter { it.length == n }
+                .take(5)
+                .forEach { out.add(it) }
+        }
+
+        // 末尾 3 字内的「de」补充 的/地/得 三形态供 GPT-2 精确裁决
+        val baseSentences = out.toList().take(2)
+        val deStart = maxOf(0, n - 3)
+        for (base in baseSentences) {
+            for (k in deStart until n) {
+                if (aligned[k].zrmCode == "de" && aligned[k].lockedChar.isEmpty()) {
+                    for (particle in charArrayOf('的', '地', '得')) {
+                        if (k == n - 1 && particle != '的') continue
+                        if (base[k] != particle) {
+                            val variant = base.substring(0, k) + particle + base.substring(k + 1)
+                            out.add(variant)
+                        }
+                    }
+                }
+            }
+        }
+        return out.take(10)
+    }
+
+    private fun applyDeParticleRules(
+        chosenSentence: String,
+        stage1Text: String,
+        zrmCodes: List<String>,
+        lockedChars: List<String>,
+        beams: List<NeuralBeamHypothesis>
+    ): String {
+        val n = chosenSentence.length
+        if (n == 0 || zrmCodes.size != n) return chosenSentence
+        val scoreMap = HashMap<String, Float>(beams.size * 2)
+        for (b in beams) {
+            val old = scoreMap[b.sentence]
+            if (old == null || b.logProb > old) {
+                scoreMap[b.sentence] = b.logProb
+            }
+        }
+        val chars = chosenSentence.toCharArray()
+        val deStart = maxOf(0, n - 3)
+        for (k in deStart until n) {
+            if (zrmCodes[k] != "de" || (k < lockedChars.size && lockedChars[k].isNotEmpty())) continue
+            val s1Char = if (stage1Text.length == n) stage1Text[k] else chars[k]
+            if (k == n - 1) {
+                if (s1Char == '的' && (chars[k] == '地' || chars[k] == '得')) {
+                    chars[k] = '的'
+                }
+                continue
+            }
+            if (s1Char !in charArrayOf('的', '地', '得')) continue
+            val baseStr = String(chars).let { it.substring(0, k) + s1Char + it.substring(k + 1) }
+            val mineScore = scoreMap[baseStr] ?: continue
+            var bestChar = s1Char
+            var bestMargin = 0f
+            for (cand in charArrayOf('的', '地', '得')) {
+                if (cand == s1Char) continue
+                val altStr = baseStr.substring(0, k) + cand + baseStr.substring(k + 1)
+                val altScore = scoreMap[altStr] ?: continue
+                val requiredLead = if (cand == '的') 2.0f else 0.0f
+                val lead = altScore - mineScore
+                if (lead > requiredLead && lead > bestMargin) {
+                    bestMargin = lead
+                    bestChar = cand
+                }
+            }
+            chars[k] = bestChar
+        }
+        return String(chars)
+    }
+
+    private fun applyRealWordScatterGuard(
+        chosenSentence: String,
+        currentChunks: List<Chunk>,
+        stage1Text: String,
+        aligned: List<AlignedSyllable>,
+        beams: List<NeuralBeamHypothesis>,
+        beamProbs: List<Double>
+    ): String {
+        val n = chosenSentence.length
+        if (stage1Text.length != n || currentChunks.isEmpty()) return chosenSentence
+        val out = chosenSentence.toCharArray()
+        var offset = 0
+        for ((idx, chunk) in currentChunks.withIndex()) {
+            val len = chunk.text.length
+            val end = offset + len
+            if (len >= 2 && end <= n && !chunk.isLocked &&
+                (offset until end).none { aligned[it].lockedChar.isNotEmpty() }
+            ) {
+                val curSlice = chunk.text
+                val targetSlice = String(out, offset, len)
+                if (curSlice != targetSlice &&
+                    store.isKnownLexiconWord(curSlice) &&
+                    !store.isKnownLexiconWord(targetSlice)
+                ) {
+                    val normCur = normalizeHomophoneClass(curSlice)
+                    val normTarget = normalizeHomophoneClass(targetSlice)
+                    var curConf = 0.0
+                    var altConf = 0.0
+                    for (b in beams.indices) {
+                        val segNorm = normalizeHomophoneClass(beams[b].sentence.substring(offset, end))
+                        if (segNorm == normCur) curConf += beamProbs[b]
+                        if (segNorm == normTarget) altConf += beamProbs[b]
+                    }
+                    val isTail = idx == currentChunks.lastIndex && end == n
+                    val allowOverwrite = if (isTail) {
+                        curConf < 0.02 && altConf > 0.85
+                    } else {
+                        curConf < 0.05 && altConf > 0.70
+                    }
+                    if (!allowOverwrite) {
+                        for (k in 0 until len) {
+                            out[offset + k] = curSlice[k]
+                        }
+                    }
+                }
+            }
+            offset = end
+        }
+        return String(out)
+    }
+
+    private fun normalizeHomophoneClass(text: String): String {
+        var changed = false
+        for (ch in text) {
+            if (ch == '她' || ch == '它' || ch == '地' || ch == '得') {
+                changed = true
+                break
+            }
+        }
+        if (!changed) return text
+        return buildString(text.length) {
+            for (ch in text) {
+                append(
+                    when (ch) {
+                        '她', '它' -> '他'
+                        '地', '得' -> '的'
+                        else -> ch
+                    }
+                )
+            }
+        }
     }
 
     /**
@@ -508,7 +757,8 @@ class NovaSentenceEngine(
             } else {
                 val syls = splitQuanpinRaw(raw)
                 if (syls.isEmpty() || syls.any { !store.isValidSyllable(it) }) return null
-                val canonicalChunkPy = syls.joinToString(" ")
+                val canonicalSyls = syls.map { store.canonicalizeSyllable(it) }
+                val canonicalChunkPy = canonicalSyls.joinToString(" ")
                 val isProtectedCustom = !chunk.isLocked && store.isProtectedCustomEntry(canonicalChunkPy, chunk.text)
                 val shouldPinChars = (chunk.isLocked || isProtectedCustom) && isHan && syls.size == chunk.text.length
                 if (isProtectedCustom && !shouldPinChars) {
@@ -516,12 +766,13 @@ class NovaSentenceEngine(
                 }
                 var cursor = chunk.rawRange.first
                 for ((si, syl) in syls.withIndex()) {
-                    val zrm = store.syllableToZrmCode(syl) ?: return null
+                    val canonical = canonicalSyls[si]
+                    val zrm = store.syllableToZrmCode(canonical) ?: return null
                     val pin = if (shouldPinChars) chunk.text[si].toString() else ""
                     out.add(
                         AlignedSyllable(
                             zrmCode = zrm,
-                            fullPinyin = syl,
+                            fullPinyin = canonical,
                             rawText = syl,
                             rawRange = cursor until (cursor + syl.length),
                             lockedChar = pin,
@@ -548,7 +799,6 @@ class NovaSentenceEngine(
         beamProbs: List<Double>,
         aligned: List<AlignedSyllable>,
         stage1Text: String,
-        prevNeuralChars: Array<Char?>,
         options: EngineOptions,
         gen: Long
     ): List<Chunk> {
@@ -587,38 +837,20 @@ class NovaSentenceEngine(
             }
 
             val end = i + spanLen
-            var word = topSentence.substring(i, end)
+            val word = topSentence.substring(i, end)
             val rawPiece = (i until end).joinToString("") { aligned[it].rawText }
             val rawRange = aligned[i].rawRange.first..aligned[end - 1].rawRange.last
             val canonicalKey = (i until end).joinToString(" ") { aligned[it].fullPinyin }
 
-            // 计算 Top-12 GPT-2 路径对该词块的一致性概率 share
+            // 计算合并路径对该词块的一致性概率 share（的/地/得与他/她/它按同源等效类合并，对齐电脑端 norm()）
+            val normWord = normalizeHomophoneClass(word)
             var agreeShare = 0.0
             val beamAlts = LinkedHashMap<String, Double>()
             for (b in beams.indices) {
                 val seg = beams[b].sentence.substring(i, end)
                 val p = beamProbs[b]
-                if (seg == word) agreeShare += p
+                if (normalizeHomophoneClass(seg) == normWord) agreeShare += p
                 beamAlts[seg] = (beamAlts[seg] ?: 0.0) + p
-            }
-
-            // 抗抖动滞回（Anti-Oscillation Hysteresis）：
-            // 对已经位于句中较靠前位置（距句尾 >= 2 字）且此前已经过神经精排的词块，
-            // 若原展示词仍在 Beam 候选内且新词概率优势不足 18%，优先保持句意稳定不来回翻跳！
-            if (!isProtected && end <= n - 2) {
-                val hasFullPrev = (i until end).all { prevNeuralChars[it] != null }
-                if (hasFullPrev) {
-                    val prevSlice = buildString(spanLen) {
-                        for (k in i until end) append(prevNeuralChars[k]!!)
-                    }
-                    if (prevSlice != word) {
-                        val prevProb = beamAlts[prevSlice] ?: 0.0
-                        if (prevProb > 0.0 && (agreeShare - prevProb) < 0.18) {
-                            word = prevSlice
-                            agreeShare = prevProb
-                        }
-                    }
-                }
             }
 
             val stage1Slice = if (stage1Text.length == n) stage1Text.substring(i, end) else null
@@ -1102,8 +1334,9 @@ class NovaSentenceEngine(
             for (len in maxSylLen downTo 1) {
                 val sub = segment.substring(i, i + len)
                 if (sub.contains('\'')) continue
-                if (store.isValidSyllable(sub)) {
-                    syllableSpans[i].add((i + len) to sub)
+                val canonical = store.canonicalizeSyllable(sub)
+                if (store.isValidSyllable(canonical)) {
+                    syllableSpans[i].add((i + len) to canonical)
                 }
             }
         }
@@ -1190,9 +1423,8 @@ class NovaSentenceEngine(
 
                 val spans = syllableSpans[nextPos]
                 val branchCap = when {
-                    depth == 0 -> 3
-                    depth < 4 -> 2
-                    else -> 1
+                    depth < 2 -> 3
+                    else -> 2
                 }
                 for (b in 0 until minOf(branchCap, spans.size)) {
                     val (endIdx, syl) = spans[b]

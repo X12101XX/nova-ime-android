@@ -36,6 +36,7 @@ class NovaLexiconStore private constructor(
     val customPhrases: CustomPhraseStore
 ) {
     private val entries = HashMap<String, List<LexiconEntry>>(120_000)
+    private val knownMultiWords = HashMap<String, Int>(120_000)
     private val validSyllables = HashSet<String>(512)
     private val abbrEntries = HashMap<String, MutableList<LexiconEntry>>(10_000)
     private val bigrams = HashMap<String, Int>(40_000)
@@ -44,6 +45,11 @@ class NovaLexiconStore private constructor(
     private val quanpinToZrm = HashMap<String, String>(512)
     /** 2 位 ZRM 编码 -> 标准全拼音节正查表（供手动添加整句词条支持自然码输入）。 */
     private val zrmToQuanpin = HashMap<String, String>(512)
+    /** 多音字词合法 ZRM 读音序列（来自桌面端 nova_word_readings.txt）。 */
+    private val wordReadings = HashMap<String, List<String>>(72_000)
+    private val polyphoneChars = HashSet<Char>(4_096)
+    private val rarePairs = HashSet<String>(256)
+    private val readingLogProbs = HashMap<String, Float>(12_000)
 
     private val _lexiconVersion = MutableStateFlow(0L)
     val lexiconVersion: StateFlow<Long> = _lexiconVersion.asStateFlow()
@@ -67,6 +73,8 @@ class NovaLexiconStore private constructor(
         loadShuangpinTables()
         loadLexicon()
         loadBigrams()
+        loadRareReadings()
+        loadWordReadings()
         isLoaded = true
     }
 
@@ -77,18 +85,148 @@ class NovaLexiconStore private constructor(
 
     fun syllableToZrmCode(syllable: String): String? {
         ensureLoaded()
-        return quanpinToZrm[syllable]
+        return quanpinToZrm[canonicalizeSyllable(syllable)]
     }
 
     fun isValidSyllable(syl: String): Boolean {
         ensureLoaded()
-        return validSyllables.contains(syl)
+        return validSyllables.contains(canonicalizeSyllable(syl))
     }
 
     fun isSyllablePrefix(prefix: String): Boolean {
         ensureLoaded()
         if (prefix.isEmpty() || prefix.length > 6) return false
-        return validSyllables.any { it.startsWith(prefix) }
+        val canonicalPrefix = canonicalizeSyllablePrefix(prefix)
+        return validSyllables.any { it.startsWith(canonicalPrefix) }
+    }
+
+    fun canonicalizeSyllable(syl: String): String {
+        return when (syl) {
+            "lue" -> "lve"
+            "nue" -> "nve"
+            "jv" -> "ju"
+            "jve" -> "jue"
+            "jvan" -> "juan"
+            "jvn" -> "jun"
+            "qv" -> "qu"
+            "qve" -> "que"
+            "qvan" -> "quan"
+            "qvn" -> "qun"
+            "xv" -> "xu"
+            "xve" -> "xue"
+            "xvan" -> "xuan"
+            "xvn" -> "xun"
+            "yv" -> "yu"
+            "yve" -> "yue"
+            "yvan" -> "yuan"
+            "yvn" -> "yun"
+            else -> syl
+        }
+    }
+
+    private fun canonicalizeSyllablePrefix(prefix: String): String {
+        if (prefix.length >= 2 && prefix[0] in charArrayOf('j', 'q', 'x', 'y') && prefix[1] == 'v') {
+            return prefix[0] + "u" + prefix.substring(2)
+        }
+        return when {
+            prefix == "lu" -> "lu"
+            prefix.startsWith("lue") -> "lve" + prefix.substring(3)
+            prefix.startsWith("nue") -> "nve" + prefix.substring(3)
+            else -> prefix
+        }
+    }
+
+    fun isKnownLexiconWord(word: String): Boolean {
+        ensureLoaded()
+        if (word.length < 2) return false
+        return knownMultiWords.containsKey(word) || userLearning.wordBoost(word) > 0
+    }
+
+    fun isRareReading(zrmCode: String, ch: Char): Boolean {
+        ensureLoaded()
+        if (rarePairs.isEmpty() || zrmCode.length < 2) return false
+        return rarePairs.contains("${zrmCode.substring(0, 2)}\t$ch")
+    }
+
+    fun readingLogProb(zrmCode: String, ch: Char): Float {
+        ensureLoaded()
+        if (readingLogProbs.isEmpty() || zrmCode.length < 2) return 0f
+        return readingLogProbs["${zrmCode.substring(0, 2)}\t$ch"] ?: 0f
+    }
+
+    /**
+     * 对齐桌面端 `nova_lm.cc::word_reading_penalty()`：
+     * 按词典词频对候选句做词边界切分，若切出的多字多音词读音与用户实际输入码不匹配（如用「六安」的 lù 拼出「六级」），
+     * 施加 -20.0 nats 罚分。
+     */
+    fun wordReadingPenalty(
+        sentence: String,
+        zrmCodes: List<String>,
+        lockedChars: List<String> = emptyList()
+    ): Float {
+        ensureLoaded()
+        val n = sentence.length
+        if (wordReadings.isEmpty() || n < 2 || zrmCodes.size != n) return 0f
+
+        var hasPoly = false
+        for (k in 0 until n) {
+            val isLocked = k < lockedChars.size && lockedChars[k].isNotEmpty()
+            if (!isLocked && zrmCodes[k].length == 2 && polyphoneChars.contains(sentence[k])) {
+                hasPoly = true
+                break
+            }
+        }
+        if (!hasPoly) return 0f
+
+        val dp = IntArray(n + 1) { Int.MIN_VALUE / 4 }
+        val prev = IntArray(n + 1)
+        dp[0] = 0
+        for (i in 0 until n) {
+            if (dp[i] <= Int.MIN_VALUE / 8) continue
+            val limit = minOf(n, i + 4)
+            for (j in (i + 1)..limit) {
+                val w = if (j == i + 1) {
+                    -950
+                } else {
+                    knownMultiWords[sentence.substring(i, j)] ?: continue
+                }
+                val cand = dp[i] + w
+                if (cand > dp[j]) {
+                    dp[j] = cand
+                    prev[j] = i
+                }
+            }
+        }
+
+        var penalty = 0f
+        var j = n
+        while (j > 0) {
+            val i = prev[j]
+            if (j - i >= 2) {
+                var allTyped = true
+                var allLocked = true
+                for (k in i until j) {
+                    if (zrmCodes[k].length != 2) {
+                        allTyped = false
+                        break
+                    }
+                    val locked = k < lockedChars.size && lockedChars[k].isNotEmpty()
+                    if (!locked) allLocked = false
+                }
+                if (allTyped && !allLocked) {
+                    val word = sentence.substring(i, j)
+                    val validCodes = wordReadings[word]
+                    if (validCodes != null) {
+                        val typedSeq = (i until j).joinToString("") { zrmCodes[it] }
+                        if (typedSeq !in validCodes) {
+                            penalty -= 20.0f
+                        }
+                    }
+                }
+            }
+            j = i
+        }
+        return penalty
     }
 
     fun isProtectedCustomEntry(pinyinKey: String, word: String): Boolean {
@@ -359,6 +497,14 @@ class NovaLexiconStore private constructor(
                         if (!hasSpace) {
                             validSyllables.add(key)
                         } else {
+                            for (e in list) {
+                                if (e.word.length >= 2) {
+                                    val old = knownMultiWords[e.word]
+                                    if (old == null || e.logScore > old) {
+                                        knownMultiWords[e.word] = e.logScore
+                                    }
+                                }
+                            }
                             val top = list[0]
                             if (top.logScore >= -385) {
                                 val abbr = buildInitialsKey(key)
@@ -399,6 +545,64 @@ class NovaLexiconStore private constructor(
             }
         }
         bigramCount = count
+    }
+
+    private fun loadRareReadings() {
+        runCatching {
+            openAsset("nova_lm/nova_rare.txt").use { raw ->
+                BufferedReader(InputStreamReader(raw, Charsets.UTF_8), 16 * 1024).use { reader ->
+                    var rareShare = 0.0
+                    reader.forEachLine { line ->
+                        if (line.isEmpty() || line[0] == '#') return@forEachLine
+                        val t1 = line.indexOf('\t')
+                        if (t1 <= 0) return@forEachLine
+                        val f0 = line.substring(0, t1)
+                        val t2 = line.indexOf('\t', t1 + 1)
+                        if (t2 < 0) {
+                            if (f0 == "rare_share") {
+                                rareShare = line.substring(t1 + 1).toDoubleOrNull() ?: 0.0
+                            }
+                            return@forEachLine
+                        }
+                        if (f0.length != 2) return@forEachLine
+                        val chStr = line.substring(t1 + 1, t2)
+                        val share = line.substring(t2 + 1).toDoubleOrNull() ?: return@forEachLine
+                        if (share <= 0.0 || chStr.isEmpty()) return@forEachLine
+                        if (chStr.length == 1) {
+                            polyphoneChars.add(chStr[0])
+                        }
+                        val key = "$f0\t$chStr"
+                        readingLogProbs[key] = kotlin.math.ln(share).toFloat()
+                        if (share < rareShare) {
+                            rarePairs.add(key)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadWordReadings() {
+        runCatching {
+            openAsset("nova_lm/nova_word_readings.txt").use { raw ->
+                BufferedReader(InputStreamReader(raw, Charsets.UTF_8), 32 * 1024).use { reader ->
+                    reader.forEachLine { line ->
+                        if (line.isEmpty() || line[0] == '#') return@forEachLine
+                        val tab = line.indexOf('\t')
+                        if (tab <= 1) return@forEachLine
+                        val word = line.substring(0, tab)
+                        val expectedLen = word.length * 2
+                        val codes = line.substring(tab + 1)
+                            .split(',')
+                            .map { it.trim() }
+                            .filter { it.length == expectedLen }
+                        if (codes.isNotEmpty()) {
+                            wordReadings[word] = codes
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun parsePayload(payload: String): List<LexiconEntry> {

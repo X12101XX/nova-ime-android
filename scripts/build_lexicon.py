@@ -10,7 +10,49 @@ import shutil
 from collections import defaultdict
 
 NOVA_LINUX = "/data/projects/NovaIme/nova-linux"
-ANDROID_ASSETS = "/data/projects/NovaIme/nova-android/app/src/main/assets"
+ANDROID_ASSETS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app", "src", "main", "assets"))
+
+
+def load_rare_readings(path: str) -> tuple[float, dict[tuple[str, str], float]]:
+    rare_share = 0.005
+    shares: dict[tuple[str, str], float] = {}
+    if not os.path.isfile(path):
+        return rare_share, shares
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) == 2 and parts[0] == "rare_share":
+                try:
+                    rare_share = float(parts[1])
+                except ValueError:
+                    pass
+                continue
+            if len(parts) >= 3 and len(parts[0]) == 2:
+                try:
+                    sh = float(parts[2])
+                except ValueError:
+                    continue
+                shares[(parts[0], parts[1])] = sh
+    return rare_share, shares
+
+
+def load_word_readings(path: str) -> dict[str, set[str]]:
+    wr: dict[str, set[str]] = {}
+    if not os.path.isfile(path):
+        return wr
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line or line.startswith("#") or "\t" not in line:
+                continue
+            word, codes = line.split("\t", 1)
+            code_set = {c.strip() for c in codes.split(",") if len(c.strip()) == len(word) * 2}
+            if code_set:
+                wr[word] = code_set
+    return wr
 
 
 def load_zrm_to_quanpin(path: str) -> dict[str, str]:
@@ -61,15 +103,26 @@ def main() -> None:
     schemes_dir = os.path.join(ANDROID_ASSETS, "schemes")
     os.makedirs(schemes_dir, exist_ok=True)
 
-    # 1. Copy all 4 official Shuangpin keymaps
+    # 1. Copy all 4 official Shuangpin keymaps (fixing ZRM lo -> luo primary + lo)
     for scheme in ("zrm", "flypy", "mspy", "sogou"):
         src = os.path.join(NOVA_LINUX, "plugins", scheme, "keys.tsv")
         dst = os.path.join(schemes_dir, f"{scheme}.tsv")
-        shutil.copyfile(src, dst)
+        if scheme == "zrm":
+            with open(src, "r", encoding="utf-8") as fin:
+                txt = fin.read()
+            txt = txt.replace("\nlo\tlo\n", "\nlo\tluo\nlo\tlo\n")
+            with open(dst, "w", encoding="utf-8") as fout:
+                fout.write(txt)
+        else:
+            shutil.copyfile(src, dst)
         print(f"Copied scheme {scheme}.tsv ({os.path.getsize(dst)} bytes)")
 
     zrm_map = load_zrm_to_quanpin(os.path.join(schemes_dir, "zrm.tsv"))
     print(f"Loaded {len(zrm_map)} ZRM syllable mappings")
+
+    rare_share, reading_shares = load_rare_readings(os.path.join(ANDROID_ASSETS, "nova_lm", "nova_rare.txt"))
+    word_readings = load_word_readings(os.path.join(ANDROID_ASSETS, "nova_lm", "nova_word_readings.txt"))
+    print(f"Loaded {len(reading_shares)} reading shares (rare_share={rare_share}) and {len(word_readings)} word readings")
 
     corpus_freq = load_corpus_lexicon(os.path.join(NOVA_LINUX, "nova-schema", "nova_lexicon.txt"))
     print(f"Loaded {len(corpus_freq)} corpus words from nova_lexicon.txt")
@@ -94,6 +147,8 @@ def main() -> None:
             if len(parts) < 2:
                 continue
             word = parts[0]
+            if word == "銆":
+                continue
             if not is_cjk_word(word):
                 continue
             scanned += 1
@@ -103,6 +158,7 @@ def main() -> None:
                 continue
 
             syllables = []
+            zrm_seq_parts = []
             valid = True
             for token in raw_codes:
                 zrm_code = token.split(";", 1)[0]
@@ -111,6 +167,7 @@ def main() -> None:
                     valid = False
                     break
                 syllables.append(py)
+                zrm_seq_parts.append(zrm_code)
             if not valid:
                 continue
 
@@ -122,15 +179,22 @@ def main() -> None:
                     wx_weight = 1
 
             c_freq = corpus_freq.get(word, 0)
-            # Filter out very obscure multi-char entries not in corpus and tiny wx weight
-            if len(word) >= 2 and c_freq == 0 and wx_weight < 80:
-                continue
-            if len(word) == 1 and c_freq == 0 and wx_weight < 200:
-                continue
-
-            # Blend Wanxiang frequency + Nova 60M corpus frequency (strongly favoring real modern corpus!)
-            # Note: corpus_freq is much denser for modern colloquial phrasing
-            combined = wx_weight + c_freq * 45
+            if len(word) >= 2:
+                allowed_zrm = word_readings.get(word)
+                if allowed_zrm is not None and "".join(zrm_seq_parts) not in allowed_zrm:
+                    continue
+                if c_freq == 0 and wx_weight < 80:
+                    continue
+                combined = wx_weight + c_freq * 45
+            else:
+                share = reading_shares.get((zrm_seq_parts[0], word), 1.0)
+                if c_freq == 0 and wx_weight < 200:
+                    continue
+                if share < rare_share and wx_weight < 200:
+                    continue
+                # Scale corpus frequency by the character's pronunciation share so rare
+                # polyphone readings (e.g. di=的, shui=说, du=都) never outrank primary ones!
+                combined = wx_weight + int(round(c_freq * 45 * share))
             py_key = " ".join(syllables)
             bucket = entries_by_py[py_key]
             if combined > bucket.get(word, 0):
@@ -171,6 +235,7 @@ def main() -> None:
         ("dian nao duan", "电脑端", 3400000),
         ("shou ji duan", "手机端", 3400000),
         ("ci", "词", 2200000),
+        ("lo", "咯", 120000),
         ("hou xuan ci", "候选词", 3800000),
         ("dong xiao", "动效", 3200000),
         ("bu li xiang", "不理想", 3400000),

@@ -11,6 +11,7 @@ import com.novaime.android.engine.UserLearningStore
 import com.novaime.android.model.ChunkConfidence
 import com.novaime.android.settings.PinyinScheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.BeforeClass
@@ -442,5 +443,127 @@ class NovaSentenceEngineTest {
         currentModel = "nova_1_ultra:Ultra"
         cacheEngine.refineWithNeuralLm(base.rawInput, base.chunks, opts)
         assertTrue("Expected model switch to bypass old model cache", scoreCalls > callsAfterLarge)
+    }
+
+    @Test
+    fun polyphoneRankingsLuoMappingAndPinyinAliasesMatchDesktop() {
+        val fp = EngineOptions(PinyinScheme.FULL_PINYIN)
+        // 单字多音不再被高频他音倒挂（旧版 di->的, kuai->会, shui->说, yue->说, du->都, xing->省）
+        assertEquals("地", engine.decodeSentence("di", emptyList(), fp).chunks.first().text)
+        assertEquals("快", engine.decodeSentence("kuai", emptyList(), fp).chunks.first().text)
+        assertEquals("水", engine.decodeSentence("shui", emptyList(), fp).chunks.first().text)
+        assertEquals("月", engine.decodeSentence("yue", emptyList(), fp).chunks.first().text)
+        assertEquals("度", engine.decodeSentence("du", emptyList(), fp).chunks.first().text)
+        assertEquals("行", engine.decodeSentence("xing", emptyList(), fp).chunks.first().text)
+
+        // luo 在全拼与小鹤/微软/搜狗双拼中均必须正常匹配词库与 ZRM 映射
+        assertEquals("逻辑", engine.decodeSentence("luoji", emptyList(), fp).chunks.joinToString("") { it.text })
+        assertEquals("网络", engine.decodeSentence("wangluo", emptyList(), fp).chunks.joinToString("") { it.text })
+        assertEquals(
+            "逻辑",
+            engine.decodeSentence("loji", emptyList(), EngineOptions(PinyinScheme.XIAOHE_SHUANGPIN)).chunks.joinToString("") { it.text }
+        )
+        assertEquals("lo", store.syllableToZrmCode("luo"))
+
+        // 全拼常见别名（lue->lve, nue->nve）
+        assertEquals("忽略", engine.decodeSentence("hulue", emptyList(), fp).chunks.joinToString("") { it.text })
+        assertEquals("虐待", engine.decodeSentence("nuedai", emptyList(), fp).chunks.joinToString("") { it.text })
+
+        // 多音词读音校验（对齐 nova_word_readings.txt）：luji 拼出「六级」必须罚 -20，而跨词边界的「不会计较」不得误罚
+        val penaltyBad = store.wordReadingPenalty("六级", listOf("lu", "ji"))
+        val penaltyGood = store.wordReadingPenalty("路基", listOf("lu", "ji"))
+        val penaltyBoundary = store.wordReadingPenalty("不会计较", listOf("bu", "hv", "ji", "jc"))
+        assertTrue("Expected wrong polyphone word penalty <= -20, got $penaltyBad", penaltyBad <= -20f)
+        assertEquals(0f, penaltyGood, 1e-4f)
+        assertEquals(0f, penaltyBoundary, 1e-4f)
+    }
+
+    @Test
+    fun stage2MatchesDesktopMinSyllablesTailRealWordGuardAndDeRules() {
+        val zrm = EngineOptions(PinyinScheme.ZRM_SHUANGPIN)
+        val fp = EngineOptions(PinyinScheme.FULL_PINYIN)
+
+        // 1. 无上文时 2 音节词（repick_min_syllables = 3）交由词库首选，不让无条件 char-beam 乱改；有上文时正常放行
+        var beamCalls = 0
+        val twoSylBeam = object : NeuralSentenceReranker {
+            override val isReady: Boolean = true
+            override val activeModelName: String = "DesktopParityBeam"
+            override fun beamDecode(
+                contextBefore: String,
+                zrmCodes: List<String>,
+                lockedChars: List<String>,
+                beamWidth: Int
+            ): List<NeuralBeamHypothesis> {
+                beamCalls++
+                return listOf(NeuralBeamHypothesis("背景", -3.0f), NeuralBeamHypothesis("北京", -4.0f))
+            }
+            override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray? = null
+        }
+        val twoSylEngine = NovaSentenceEngine(store, twoSylBeam)
+        val twoSylStage1 = twoSylEngine.decodeSentence("beijing", emptyList(), fp)
+        assertNull(twoSylEngine.refineWithNeuralLm(twoSylStage1.rawInput, twoSylStage1.chunks, fp))
+        assertEquals(0, beamCalls)
+        val withCtx = EngineOptions(PinyinScheme.FULL_PINYIN, contextBeforeCursor = "电脑桌面的")
+        val twoSylWithCtx = twoSylEngine.refineWithNeuralLm(twoSylStage1.rawInput, twoSylStage1.chunks, withCtx)
+        assertEquals("背景", twoSylWithCtx?.chunks?.joinToString("") { it.text })
+        assertTrue(beamCalls > 0)
+
+        // 2. tail_real_word_guard：把 + 归档（bagvdh），未敲后续字时不得把词库真词「归档」改成散字「鬼当」
+        val scatterBeam = object : NeuralSentenceReranker {
+            override val isReady: Boolean = true
+            override val activeModelName: String = "ScatterBeam"
+            override fun beamDecodeWithCandidates(
+                contextBefore: String,
+                zrmCodes: List<String>,
+                lockedChars: List<String>,
+                extraCandidates: List<String>,
+                beamWidth: Int
+            ): List<NeuralBeamHypothesis> {
+                return listOf(
+                    NeuralBeamHypothesis("把鬼当", -5.0f),
+                    NeuralBeamHypothesis("把归档", -6.2f)
+                )
+            }
+            override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray? = null
+        }
+        val scatterEngine = NovaSentenceEngine(store, scatterBeam)
+        val s1Tail = scatterEngine.decodeSentence("bagvdh", emptyList(), zrm)
+        assertEquals("把归档", s1Tail.chunks.joinToString("") { it.text })
+        val tailRefined = scatterEngine.refineWithNeuralLm(s1Tail.rawInput, s1Tail.chunks, zrm)
+        assertEquals("把归档", (tailRefined?.chunks ?: s1Tail.chunks).joinToString("") { it.text })
+
+        // 3. 句末的 de 暂不提前翻成「地/得」，句中非末尾 de 则可改写为「得」
+        val deBeam = object : NeuralSentenceReranker {
+            override val isReady: Boolean = true
+            override val activeModelName: String = "DeParticleBeam"
+            override fun beamDecodeWithCandidates(
+                contextBefore: String,
+                zrmCodes: List<String>,
+                lockedChars: List<String>,
+                extraCandidates: List<String>,
+                beamWidth: Int
+            ): List<NeuralBeamHypothesis> {
+                return if (zrmCodes.size == 4) {
+                    listOf(
+                        NeuralBeamHypothesis("跑得很快", -4.0f),
+                        NeuralBeamHypothesis("跑的很快", -5.2f)
+                    )
+                } else {
+                    listOf(
+                        NeuralBeamHypothesis("我跑得", -4.0f),
+                        NeuralBeamHypothesis("我跑的", -4.5f)
+                    )
+                }
+            }
+            override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray? = null
+        }
+        val deEngine = NovaSentenceEngine(store, deBeam)
+        val trailingDe = deEngine.decodeSentence("wopkde", emptyList(), zrm)
+        val trailingRefined = deEngine.refineWithNeuralLm(trailingDe.rawInput, trailingDe.chunks, zrm)
+        assertTrue((trailingRefined?.chunks ?: trailingDe.chunks).joinToString("") { it.text }.endsWith("的"))
+
+        val midDe = deEngine.decodeSentence("pkdehfkl", emptyList(), zrm)
+        val midRefined = deEngine.refineWithNeuralLm(midDe.rawInput, midDe.chunks, zrm)!!
+        assertEquals("跑得很快", midRefined.chunks.joinToString("") { it.text })
     }
 }

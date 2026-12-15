@@ -29,8 +29,16 @@ interface NeuralSentenceReranker {
         contextBefore: String,
         zrmCodes: List<String>,
         lockedChars: List<String>,
-        beamWidth: Int = 8
+        beamWidth: Int = 20
     ): List<NeuralBeamHypothesis>? = null
+
+    fun beamDecodeWithCandidates(
+        contextBefore: String,
+        zrmCodes: List<String>,
+        lockedChars: List<String>,
+        extraCandidates: List<String> = emptyList(),
+        beamWidth: Int = 20
+    ): List<NeuralBeamHypothesis>? = beamDecode(contextBefore, zrmCodes, lockedChars, beamWidth)
 
     fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray?
 }
@@ -58,7 +66,8 @@ class NativeNeuralLm : NeuralSentenceReranker {
         modelFile: File,
         charmapFile: File?,
         displayName: String,
-        threads: Int = defaultMobileThreads()
+        threads: Int = defaultMobileThreads(),
+        rareFile: File? = null
     ): Boolean {
         if (!libraryLoaded.get()) {
             Log.w(TAG, "libnova_lm_jni unavailable on this ABI/runtime; falling back to Stage-1.")
@@ -71,8 +80,9 @@ class NativeNeuralLm : NeuralSentenceReranker {
         return rwLock.write {
             unloadLocked()
             val charmapPath = charmapFile?.takeIf { it.isFile }?.absolutePath.orEmpty()
+            val rarePath = rareFile?.takeIf { it.isFile }?.absolutePath.orEmpty()
             val handle = runCatching {
-                nativeLoad(modelFile.absolutePath, charmapPath, threads, 1024)
+                nativeLoad(modelFile.absolutePath, charmapPath, rarePath, threads, 2048)
             }.onFailure {
                 Log.e(TAG, "nativeLoad threw for ${modelFile.name}", it)
             }.getOrDefault(0L)
@@ -94,20 +104,47 @@ class NativeNeuralLm : NeuralSentenceReranker {
         lockedChars: List<String>,
         beamWidth: Int
     ): List<NeuralBeamHypothesis>? {
+        return beamDecodeWithCandidates(
+            contextBefore = contextBefore,
+            zrmCodes = zrmCodes,
+            lockedChars = lockedChars,
+            extraCandidates = emptyList(),
+            beamWidth = beamWidth
+        )
+    }
+
+    override fun beamDecodeWithCandidates(
+        contextBefore: String,
+        zrmCodes: List<String>,
+        lockedChars: List<String>,
+        extraCandidates: List<String>,
+        beamWidth: Int
+    ): List<NeuralBeamHypothesis>? {
         if (zrmCodes.isEmpty()) return null
         val raw = rwLock.read {
             val handle = nativeHandle
             if (handle == 0L) return null
             runCatching {
-                nativeBeamDecode(
-                    handle,
-                    contextBefore,
-                    zrmCodes.toTypedArray(),
-                    lockedChars.toTypedArray(),
-                    beamWidth
-                )
+                if (extraCandidates.isEmpty()) {
+                    nativeBeamDecode(
+                        handle,
+                        contextBefore,
+                        zrmCodes.toTypedArray(),
+                        lockedChars.toTypedArray(),
+                        beamWidth
+                    )
+                } else {
+                    nativeBeamDecodeWithCandidates(
+                        handle,
+                        contextBefore,
+                        zrmCodes.toTypedArray(),
+                        lockedChars.toTypedArray(),
+                        extraCandidates.toTypedArray(),
+                        beamWidth
+                    )
+                }
             }.onFailure {
-                Log.e(TAG, "nativeBeamDecode failed", it)
+                Log.e(TAG, "nativeBeamDecodeWithCandidates failed", it)
             }.getOrNull()
         } ?: return null
 
@@ -147,12 +184,20 @@ class NativeNeuralLm : NeuralSentenceReranker {
         }
     }
 
-    private external fun nativeLoad(modelPath: String, charmapPath: String, threads: Int, cap: Int): Long
+    private external fun nativeLoad(modelPath: String, charmapPath: String, rarePath: String, threads: Int, cap: Int): Long
     private external fun nativeBeamDecode(
         handle: Long,
         contextBefore: String,
         zrmCodes: Array<String>,
         lockedChars: Array<String>,
+        beamWidth: Int
+    ): Array<String>?
+    private external fun nativeBeamDecodeWithCandidates(
+        handle: Long,
+        contextBefore: String,
+        zrmCodes: Array<String>,
+        lockedChars: Array<String>,
+        extraCandidates: Array<String>,
         beamWidth: Int
     ): Array<String>?
     private external fun nativeScoreCandidates(handle: Long, contextBefore: String, candidates: Array<String>): FloatArray?

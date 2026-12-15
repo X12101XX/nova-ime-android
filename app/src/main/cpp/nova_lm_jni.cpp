@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "mixed_tokenizer.h"
@@ -19,6 +21,9 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
+
+constexpr float kReadingWeight = 0.5f;  // Matches nova.schema.yaml reading_weight: 0.5
+constexpr float kUnseenPenalty = -20.0f;
 
 struct BeamHyp {
     int node = -1;
@@ -37,9 +42,15 @@ struct NativeLmSession {
     std::unique_ptr<nova_lm::MixedTokenizer> tokenizer;
     nova_lm::TreeLM lm;
     int root_id = -1;
+    int unk_id = -1;
+    int tree_cap = 2048;
 
-    // 2-letter ZRM code -> list of (token_id, utf8_char) from Nova's official charmap.tsv
+    // 2-letter ZRM code -> filtered (token_id, utf8_char) excluding rare readings (< rare_share)
     std::unordered_map<std::string, std::vector<std::pair<int, std::string>>> charmap;
+
+    // Rare readings & polyphone reading log-probabilities from nova_rare.txt
+    std::unordered_set<std::string> rare_pairs;          // "code\tutf8_char"
+    std::unordered_map<std::string, float> reading_lp;   // "code\tutf8_char" -> ln(share)
 
     // Cached context prefix in KV tree
     std::string cached_ctx_utf8;
@@ -95,6 +106,62 @@ std::u32string utf8_to_u32(const std::string &s) {
     return out;
 }
 
+bool is_han_utf8(const std::string &ch_utf8) {
+    auto u32 = utf8_to_u32(ch_utf8);
+    if (u32.size() != 1) return false;
+    char32_t c = u32[0];
+    return (c >= 0x3400 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x3ffff);
+}
+
+bool is_rare_pair(const NativeLmSession &sess, const std::string &code, const std::string &ch_utf8) {
+    if (sess.rare_pairs.empty() || code.size() < 2) return false;
+    return sess.rare_pairs.count(code.substr(0, 2) + "\t" + ch_utf8) > 0;
+}
+
+float get_reading_lp(const NativeLmSession &sess, const std::string &code, const std::string &ch_utf8) {
+    if (sess.reading_lp.empty() || code.size() < 2) return 0.0f;
+    auto it = sess.reading_lp.find(code.substr(0, 2) + "\t" + ch_utf8);
+    return it == sess.reading_lp.end() ? 0.0f : it->second;
+}
+
+void load_rare_file(NativeLmSession &sess, const std::string &rare_path) {
+    sess.rare_pairs.clear();
+    sess.reading_lp.clear();
+    if (rare_path.empty()) return;
+    std::ifstream in(rare_path);
+    if (!in.is_open()) {
+        LOGE("Cannot open nova_rare: %s", rare_path.c_str());
+        return;
+    }
+    double rare_share = 0.0;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        auto t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        std::string f0 = line.substr(0, t1);
+        auto t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) {
+            if (f0 == "rare_share") {
+                rare_share = std::atof(line.substr(t1 + 1).c_str());
+            }
+            continue;
+        }
+        if (f0.size() != 2) continue;
+        std::string ch = line.substr(t1 + 1, t2 - t1 - 1);
+        double share = std::atof(line.substr(t2 + 1).c_str());
+        if (share <= 0.0 || ch.empty()) continue;
+        std::string key = f0 + "\t" + ch;
+        sess.reading_lp[key] = static_cast<float>(std::log(share));
+        if (share < rare_share) {
+            sess.rare_pairs.insert(std::move(key));
+        }
+    }
+    LOGI("Loaded nova_rare %s: rare_share=%.4f, readings=%zu, rare=%zu",
+         rare_path.c_str(), rare_share, sess.reading_lp.size(), sess.rare_pairs.size());
+}
+
 void load_charmap_file(NativeLmSession &sess, const std::string &charmap_path) {
     sess.charmap.clear();
     if (charmap_path.empty()) return;
@@ -105,6 +172,7 @@ void load_charmap_file(NativeLmSession &sess, const std::string &charmap_path) {
     }
     std::string line;
     size_t total_pairs = 0;
+    size_t filtered_rare = 0;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         auto tab = line.find('\t');
@@ -116,6 +184,10 @@ void load_charmap_file(NativeLmSession &sess, const std::string &charmap_path) {
             std::vector<std::pair<int, std::string>> entries;
             entries.reserve(chars.size());
             for (const auto &ch : chars) {
+                if (is_rare_pair(sess, code, ch)) {
+                    ++filtered_rare;
+                    continue;
+                }
                 int tid = sess.tokenizer->token_id(ch);
                 if (tid >= 0 && tid < sess.lm.vocab_size()) {
                     entries.emplace_back(tid, ch);
@@ -129,8 +201,8 @@ void load_charmap_file(NativeLmSession &sess, const std::string &charmap_path) {
             continue;
         }
     }
-    LOGI("Loaded charmap %s: %zu syllables, %zu char tokens",
-         charmap_path.c_str(), sess.charmap.size(), total_pairs);
+    LOGI("Loaded charmap %s: %zu syllables, %zu char tokens (filtered %zu rare)",
+         charmap_path.c_str(), sess.charmap.size(), total_pairs, filtered_rare);
 }
 
 bool ensure_context_prefilled(NativeLmSession &sess, const std::string &ctx_utf8) {
@@ -139,7 +211,7 @@ bool ensure_context_prefilled(NativeLmSession &sess, const std::string &ctx_utf8
     }
 
     auto history = utf8_to_u32(ctx_utf8);
-    auto ctx_ids = nova_lm::context_helpers::context_tokens(*sess.tokenizer, history, 20, 28, false);
+    auto ctx_ids = nova_lm::context_helpers::context_tokens(*sess.tokenizer, history, 30, 36, false);
 
     std::vector<int> full_ctx;
     full_ctx.reserve(ctx_ids.size() + 1);
@@ -170,69 +242,13 @@ bool ensure_context_prefilled(NativeLmSession &sess, const std::string &ctx_utf8
     return true;
 }
 
-}  // namespace
-
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_novaime_android_engine_NativeNeuralLm_nativeLoad(
+jobjectArray run_beam_and_score_internal(
     JNIEnv *env,
-    jobject /*thiz*/,
-    jstring jModelPath,
-    jstring jCharmapPath,
-    jint threads,
-    jint cap) {
-    std::string path = jstring_to_utf8(env, jModelPath);
-    std::string charmap_path = jstring_to_utf8(env, jCharmapPath);
-    if (path.empty()) return 0;
-
-    try {
-        auto sess = std::make_unique<NativeLmSession>();
-        sess->tokenizer = std::make_unique<nova_lm::MixedTokenizer>(path);
-        const int safe_threads = std::max(1, std::min(static_cast<int>(threads), 4));
-        const int safe_cap = std::max(256, std::min(static_cast<int>(cap), 1536));
-
-        if (!sess->lm.load(path, safe_threads, safe_cap, "", false, false, true, false)) {
-            LOGE("TreeLM::load failed for %s", path.c_str());
-            return 0;
-        }
-
-        sess->root_id = sess->tokenizer->root_token_id();
-        if (sess->root_id < 0) {
-            sess->root_id = nova_lm::context_helpers::root_token(*sess->tokenizer, true);
-        }
-
-        load_charmap_file(*sess, charmap_path);
-
-        LOGI("Loaded Nova GGUF model: %s (layers=%d, d=%d, vocab=%d, hybrid=%d, repacked=%d, cap=%d)",
-             path.c_str(), sess->lm.n_layer(), sess->lm.d_model(), sess->lm.vocab_size(),
-             sess->lm.is_hybrid() ? 1 : 0, sess->lm.repacked_count(), safe_cap);
-
-        return reinterpret_cast<jlong>(sess.release());
-    } catch (const std::exception &e) {
-        LOGE("Exception loading model %s: %s", path.c_str(), e.what());
-        return 0;
-    } catch (...) {
-        LOGE("Unknown exception loading model %s", path.c_str());
-        return 0;
-    }
-}
-
-/**
- * Desktop-identical GPT-2 character-level incremental prefix-tree beam search!
- *
- * Given canonical 2-letter ZRM syllable codes `zrmCodes[0..M-1]` and optional `lockedChars[0..M-1]`
- * (empty string = unlocked), runs GPT-2 beam search directly over `charmap.tsv` characters while
- * reusing the KV-cache prefix tree across keystrokes.
- *
- * Returns an array of strings encoded as `"<utf8_sentence>\t<float_log_score>"`, ordered best-first!
- */
-extern "C" JNIEXPORT jobjectArray JNICALL
-Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecode(
-    JNIEnv *env,
-    jobject /*thiz*/,
     jlong handle,
     jstring jContextBefore,
     jobjectArray jZrmCodes,
     jobjectArray jLockedChars,
+    jobjectArray jExtraCandidates,
     jint beamWidth) {
     if (handle == 0 || !jZrmCodes) return nullptr;
     const jsize m = env->GetArrayLength(jZrmCodes);
@@ -260,7 +276,19 @@ Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecode(
         }
     }
 
-    const int B = std::max(4, std::min(static_cast<int>(beamWidth), 16));
+    std::vector<std::string> extra_cands;
+    if (jExtraCandidates) {
+        const jsize ec = env->GetArrayLength(jExtraCandidates);
+        extra_cands.reserve(static_cast<size_t>(ec));
+        for (jsize i = 0; i < ec; ++i) {
+            auto js = static_cast<jstring>(env->GetObjectArrayElement(jExtraCandidates, i));
+            std::string s = jstring_to_utf8(env, js);
+            if (js) env->DeleteLocalRef(js);
+            if (!s.empty()) extra_cands.push_back(std::move(s));
+        }
+    }
+
+    const int B = std::max(4, std::min(static_cast<int>(beamWidth), 32));
     std::vector<std::string> formatted_results;
 
     try {
@@ -268,6 +296,8 @@ Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecode(
         if (!ensure_context_prefilled(*sess, ctx_utf8)) {
             return nullptr;
         }
+
+        const int tree_limit = std::min(sess->lm.max_pos(), sess->lm.cap());
 
         // 1. Find longest reusable prefix in cached beam steps (incremental KV-cache reuse!)
         size_t match = 0;
@@ -280,14 +310,12 @@ Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecode(
             }
         }
 
-        // If tree is near capacity, restart cleanly from context root
         const int needed_estimate = static_cast<int>((codes.size() - match) * B);
         const int keep_tree_size = match == 0
             ? static_cast<int>(sess->cached_ctx_tokens.size())
             : sess->beam_steps[match - 1].tree_size_after;
 
-        if (keep_tree_size + needed_estimate + 16 >= sess->lm.max_pos() ||
-            keep_tree_size + needed_estimate + 16 >= 1480) {
+        if (keep_tree_size + needed_estimate + 16 >= tree_limit) {
             match = 0;
             sess->beam_steps.clear();
             sess->lm.truncate(static_cast<int>(sess->cached_ctx_tokens.size()));
@@ -296,7 +324,6 @@ Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecode(
             sess->lm.truncate(keep_tree_size);
         }
 
-        // Starting active beams
         std::vector<BeamHyp> active;
         if (match == 0) {
             active.push_back({sess->ctx_tail, 0.0f, ""});
@@ -323,7 +350,6 @@ Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecode(
                 }
             }
             if (allowed.empty()) {
-                // Unknown syllable code: abort neural beam so caller falls back cleanly
                 sess->beam_steps.clear();
                 sess->lm.truncate(static_cast<int>(sess->cached_ctx_tokens.size()));
                 return nullptr;
@@ -336,14 +362,16 @@ Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecode(
                 std::string text;
             };
             std::vector<Proposal> proposals;
-            proposals.reserve(active.size() * std::min<size_t>(allowed.size(), 16));
+            proposals.reserve(active.size() * std::min<size_t>(allowed.size(), static_cast<size_t>(B)));
 
             for (const auto &hyp : active) {
-                // Score all allowed characters for this syllable using fast dot-product logp()
                 std::vector<std::pair<float, size_t>> local_top;
                 local_top.reserve(allowed.size());
                 for (size_t a = 0; a < allowed.size(); ++a) {
                     float lp = sess->lm.logp(hyp.node, allowed[a].first);
+                    if (pin.empty()) {
+                        lp += kReadingWeight * get_reading_lp(*sess, code, allowed[a].second);
+                    }
                     local_top.emplace_back(lp, a);
                 }
                 const size_t k_local = std::min<size_t>(local_top.size(), static_cast<size_t>(B));
@@ -362,7 +390,6 @@ Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecode(
 
             if (proposals.empty()) return nullptr;
 
-            // Sort globally and keep top-B distinct strings
             std::sort(proposals.begin(), proposals.end(),
                       [](const Proposal &a, const Proposal &b) { return a.score > b.score; });
 
@@ -380,28 +407,163 @@ Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecode(
                 }
                 if (dup) continue;
 
-                // Always add the node so the next keystroke can extend it without re-running!
                 int child = sess->lm.add(p.parent_node, p.tok_id);
                 if (child < 0) {
-                    // Tree full: return best proposals scored so far without failing
-                    next_beams.push_back({p.parent_node, p.score, p.text});
+                    if (is_last_step) {
+                        next_beams.push_back({p.parent_node, p.score, p.text});
+                    } else {
+                        break;
+                    }
                 } else {
                     next_beams.push_back({child, p.score, p.text});
                 }
                 if (static_cast<int>(next_beams.size()) >= B) break;
             }
 
-            // Single batched flush on ONLY <= B new nodes!
-            sess->lm.flush(false);
+            if (next_beams.empty()) {
+                sess->beam_steps.clear();
+                sess->lm.truncate(static_cast<int>(sess->cached_ctx_tokens.size()));
+                return nullptr;
+            }
 
+            sess->lm.flush(false);
             active = std::move(next_beams);
             sess->beam_steps.push_back({code, pin, sess->lm.size(), active});
-            (void)is_last_step;
         }
 
-        formatted_results.reserve(active.size());
+        // Merge beam results + scored Stage-1 / `de` candidates on the exact same GPT-2 + reading_lp scale!
+        std::unordered_map<std::string, float> merged_scores;
+        merged_scores.reserve(active.size() + extra_cands.size());
         for (const auto &h : active) {
-            formatted_results.push_back(h.text_utf8 + "\t" + std::to_string(h.score));
+            auto it = merged_scores.find(h.text_utf8);
+            if (it == merged_scores.end() || h.score > it->second) {
+                merged_scores[h.text_utf8] = h.score;
+            }
+        }
+
+        if (!extra_cands.empty()) {
+            const int beam_tree_end = sess->lm.size();
+            std::vector<std::pair<std::string, std::vector<std::string>>> cand_chars;
+            cand_chars.reserve(extra_cands.size());
+            for (const auto &cand : extra_cands) {
+                if (merged_scores.count(cand) > 0) continue;
+                try {
+                    auto chars = nova_lm::utf8_chars(cand);
+                    if (chars.size() == codes.size()) {
+                        cand_chars.emplace_back(cand, std::move(chars));
+                    }
+                } catch (...) {
+                    continue;
+                }
+            }
+
+            if (!cand_chars.empty()) {
+                nova_lm::context_helpers::TokenPrefixes tp;
+                std::vector<std::vector<nova_lm::context_helpers::Piece>> cand_pieces;
+                std::vector<std::vector<int>> cand_toks;
+                cand_pieces.reserve(cand_chars.size());
+                cand_toks.reserve(cand_chars.size());
+
+                bool fit_all = true;
+                for (const auto &[cand_str, chars] : cand_chars) {
+                    (void)cand_str;
+                    std::vector<nova_lm::context_helpers::Piece> pieces;
+                    std::vector<int> toks;
+                    pieces.reserve(chars.size() > 0 ? chars.size() - 1 : 0);
+                    toks.reserve(chars.size());
+                    for (size_t k = 0; k < chars.size(); ++k) {
+                        int tid = sess->tokenizer->token_id(chars[k]);
+                        if (tid < 0 || tid >= sess->lm.vocab_size()) {
+                            tid = sess->unk_id;
+                        }
+                        toks.push_back(tid);
+                        if (k + 1 < chars.size()) {
+                            pieces.push_back({tid, 0, 0});
+                        }
+                    }
+                    if (tp.add(sess->lm, sess->ctx_tail, pieces) < 0) {
+                        fit_all = false;
+                        break;
+                    }
+                    cand_pieces.push_back(std::move(pieces));
+                    cand_toks.push_back(std::move(toks));
+                }
+
+                if (!fit_all) {
+                    // Tree full while adding extra candidates: safely score on a clean context prefix
+                    sess->beam_steps.clear();
+                    sess->lm.truncate(static_cast<int>(sess->cached_ctx_tokens.size()));
+                    tp.clear();
+                    cand_pieces.clear();
+                    cand_toks.clear();
+                    for (const auto &[cand_str, chars] : cand_chars) {
+                        (void)cand_str;
+                        std::vector<nova_lm::context_helpers::Piece> pieces;
+                        std::vector<int> toks;
+                        pieces.reserve(chars.size() > 0 ? chars.size() - 1 : 0);
+                        toks.reserve(chars.size());
+                        for (size_t k = 0; k < chars.size(); ++k) {
+                            int tid = sess->tokenizer->token_id(chars[k]);
+                            if (tid < 0 || tid >= sess->lm.vocab_size()) {
+                                tid = sess->unk_id;
+                            }
+                            toks.push_back(tid);
+                            if (k + 1 < chars.size()) {
+                                pieces.push_back({tid, 0, 0});
+                            }
+                        }
+                        if (tp.add(sess->lm, sess->ctx_tail, pieces) < 0) break;
+                        cand_pieces.push_back(std::move(pieces));
+                        cand_toks.push_back(std::move(toks));
+                    }
+                }
+
+                if (!cand_toks.empty()) {
+                    sess->lm.flush(false);
+                    for (size_t i = 0; i < cand_toks.size(); ++i) {
+                        const auto &chars = cand_chars[i].second;
+                        const auto &toks = cand_toks[i];
+                        int parent = sess->ctx_tail;
+                        float total = 0.0f;
+                        bool ok = true;
+                        for (size_t k = 0; k < toks.size(); ++k) {
+                            if (parent < 0) {
+                                ok = false;
+                                break;
+                            }
+                            int tid = toks[k];
+                            float lp = sess->lm.logp(parent, tid);
+                            bool typed = locked[k].empty() && codes[k].size() == 2;
+                            bool unseen = (tid == sess->unk_id) && is_han_utf8(chars[k]) && typed;
+                            bool rare = typed && is_rare_pair(*sess, codes[k], chars[k]);
+                            total += (unseen || rare) ? std::min(lp, kUnseenPenalty) : lp;
+                            if (typed) {
+                                total += kReadingWeight * get_reading_lp(*sess, codes[k], chars[k]);
+                            }
+                            if (k + 1 < toks.size()) {
+                                parent = tp.child(parent, tid);
+                            }
+                        }
+                        if (ok) {
+                            merged_scores[cand_chars[i].first] = total;
+                        }
+                    }
+                }
+
+                // Restore beam tree cleanly so next keystroke still hits incremental KV cache!
+                if (fit_all) {
+                    sess->lm.truncate(beam_tree_end);
+                }
+            }
+        }
+
+        std::vector<std::pair<std::string, float>> ranked(merged_scores.begin(), merged_scores.end());
+        std::sort(ranked.begin(), ranked.end(),
+                  [](const auto &a, const auto &b) { return a.second > b.second; });
+
+        formatted_results.reserve(ranked.size());
+        for (const auto &kv : ranked) {
+            formatted_results.push_back(kv.first + "\t" + std::to_string(kv.second));
         }
     } catch (const std::exception &e) {
         LOGE("Exception in nativeBeamDecode: %s", e.what());
@@ -421,6 +583,85 @@ Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecode(
         if (s) env->DeleteLocalRef(s);
     }
     return out;
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_novaime_android_engine_NativeNeuralLm_nativeLoad(
+    JNIEnv *env,
+    jobject /*thiz*/,
+    jstring jModelPath,
+    jstring jCharmapPath,
+    jstring jRarePath,
+    jint threads,
+    jint cap) {
+    std::string path = jstring_to_utf8(env, jModelPath);
+    std::string charmap_path = jstring_to_utf8(env, jCharmapPath);
+    std::string rare_path = jstring_to_utf8(env, jRarePath);
+    if (path.empty()) return 0;
+
+    try {
+        auto sess = std::make_unique<NativeLmSession>();
+        sess->tokenizer = std::make_unique<nova_lm::MixedTokenizer>(path);
+        const int safe_threads = std::max(1, std::min(static_cast<int>(threads), 4));
+        const int safe_cap = std::max(256, std::min(static_cast<int>(cap), 4096));
+        sess->tree_cap = safe_cap;
+
+        if (!sess->lm.load(path, safe_threads, safe_cap, "", false, false, true, false)) {
+            LOGE("TreeLM::load failed for %s", path.c_str());
+            return 0;
+        }
+
+        sess->root_id = sess->tokenizer->root_token_id();
+        if (sess->root_id < 0) {
+            sess->root_id = nova_lm::context_helpers::root_token(*sess->tokenizer, true);
+        }
+        sess->unk_id = sess->tokenizer->unknown_token_id();
+        if (sess->unk_id < 0) {
+            sess->unk_id = sess->tokenizer->token_id("[UNK]");
+        }
+
+        load_rare_file(*sess, rare_path);
+        load_charmap_file(*sess, charmap_path);
+
+        LOGI("Loaded Nova GGUF model: %s (layers=%d, d=%d, vocab=%d, hybrid=%d, repacked=%d, cap=%d)",
+             path.c_str(), sess->lm.n_layer(), sess->lm.d_model(), sess->lm.vocab_size(),
+             sess->lm.is_hybrid() ? 1 : 0, sess->lm.repacked_count(), safe_cap);
+
+        return reinterpret_cast<jlong>(sess.release());
+    } catch (const std::exception &e) {
+        LOGE("Exception loading model %s: %s", path.c_str(), e.what());
+        return 0;
+    } catch (...) {
+        LOGE("Unknown exception loading model %s", path.c_str());
+        return 0;
+    }
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecode(
+    JNIEnv *env,
+    jobject /*thiz*/,
+    jlong handle,
+    jstring jContextBefore,
+    jobjectArray jZrmCodes,
+    jobjectArray jLockedChars,
+    jint beamWidth) {
+    return run_beam_and_score_internal(env, handle, jContextBefore, jZrmCodes, jLockedChars, nullptr, beamWidth);
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_novaime_android_engine_NativeNeuralLm_nativeBeamDecodeWithCandidates(
+    JNIEnv *env,
+    jobject /*thiz*/,
+    jlong handle,
+    jstring jContextBefore,
+    jobjectArray jZrmCodes,
+    jobjectArray jLockedChars,
+    jobjectArray jExtraCandidates,
+    jint beamWidth) {
+    return run_beam_and_score_internal(env, handle, jContextBefore, jZrmCodes, jLockedChars, jExtraCandidates, beamWidth);
 }
 
 extern "C" JNIEXPORT jfloatArray JNICALL
