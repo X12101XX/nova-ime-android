@@ -1,0 +1,49 @@
+# Nova 星语输入法（Android 端）
+
+基于 **Kotlin + Jetpack Compose + Material Design 3（Material You）** 与桌面端同源本地神经网络（`ggml` + Nova `TreeLM`）打造的现代中文整句输入法。
+
+## 核心特性
+
+- **本地整句神经推理（离线即用）**
+  - 内置基础模型 **Nova-1（GPT-2，111 MB）** + `charmap.tsv` 字符级前缀树增量 KV-Cache Beam Search，离线即可获得高精度中文整句输出；
+  - 支持在设置中按需下载官方 **Nova-1 Lite（63 MB）**、**Nova-1 Large（Qwen3，290 MB）**、**Nova-1 Ultra（Qwen3，880 MB）** `.novaplugin` 模型包并自动流式解压切换；
+  - 搭配 191k 万象+Nova 词库、35k Bigram 与本地持久化词库自学习；
+  - **神经网络前缀稳定器 + 抗抖动滞回**：连续打字或退格时牢牢稳定前文已精排词块，杜绝新打字时句子闪回未优化版本或两句意来回波动。
+- **44dp 单行「待输出区」与原地变形纠错**
+  - 顶部动态展开 22dp 原始拼音/双拼编码条 + 44dp 固定高度单行待输出/选词/原位改拼音原地变形切换；
+  - 四态语义词块（高把握 / 模型改写 / 低把握存疑 / 手动锁定）+ 长句左侧溢出存疑跳转；
+  - 支持正文内联预编辑（`setComposingText` + Span）、点击正文反推词块选词、以及受限宿主 App 的无感降级。
+- **全拼 + 4 套官方双拼方案**
+  - 原生支持星语全拼、自然码双拼、小鹤双拼、微软双拼、搜狗双拼（含可选键帽双拼提示）。
+- **Gboard 级布局、动效与真悬浮窗口模式**
+  - 完整 Material Design 3 色阶分层（支持 Android 12+ Material You 动态取色），零 Ripple 瞬时反馈、零 AI 炫光装饰；
+  - 零 `PopupWindow` IPC 平面按键气泡叠层（支持 30–300 ms 停留时长自定义 + 长按强调色高亮与拖离取消）；
+  - **真悬浮窗口模式（Floating Mode）**：横竖屏皆可自由拖动与右下角缩放，并精准设置 `TOUCHABLE_INSETS_REGION` 实现外部点击穿透，彻底解决横屏挖孔屏两侧不对称问题；
+  - 内置自由拖拽调高/抬升、独立 3×4 九宫格数字键盘、文本选择编辑面板、剪贴板历史（含置顶）以及可自由定制的顶部快捷功能栏。
+
+## 直接安装使用
+
+前往本仓库的 [Releases](../../releases) 页面下载最新的 `nova-ime-v0.5.0-arm64.apk`（适用于绝大多数 64 位 ARM Android 手机，已内置基础 GPT-2 模型，无需联网即可使用）。
+
+## 从源码构建
+
+由于 `gpt2.gguf`（111 MB）超过 GitHub 单文件上限且 `ggml` 为外部 C/C++ 子模块，首次构建前请先运行依赖拉取脚本：
+
+```bash
+chmod +x scripts/prepare_deps.sh
+./scripts/prepare_deps.sh
+
+# 运行全量单元测试并构建 Release APK（arm64-v8a）
+./gradlew testDebugUnitTest assembleRelease
+```
+
+构建环境要求：
+- JDK 17 或 21
+- Android SDK 35（Build-Tools `35.0.0`）
+- Android NDK `27.x` + CMake `3.22.1`
+
+## 致谢与许可
+
+- 核心神经语言模型推理框架与模型权重源自上游 [Nova Input Method](https://github.com/nova-ime) 项目与 [ggml](https://github.com/ggml-org/ggml)。
+- 词库与双拼映射参考 [rime-wanxiang](https://github.com/amzxyz/rime-wanxiang) 与 [rime-ice](https://github.com/iDvel/rime-ice)。
+- 本项目采用 **GPL-3.0** 协议开源，详见 [LICENSE](LICENSE)。

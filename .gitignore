@@ -1,0 +1,21 @@
+# Gradle & Android build artifacts
+.gradle/
+.kotlin/
+build/
+app/build/
+app/.cxx/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# External C++ dependency & large GGUF model (>100 MB, downloaded via scripts/prepare_deps.sh)
+third_party/ggml/
+app/src/main/assets/nova_lm/*.gguf

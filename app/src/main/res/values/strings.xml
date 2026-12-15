@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Nova 星语输入法</string>
+    <string name="ime_name">Nova 星语输入法</string>
+    <string name="subtype_zh_cn">星语拼音（整句）</string>
+    <string name="subtype_en_us">English (QWERTY)</string>
+</resources>

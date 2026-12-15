@@ -1,0 +1,1574 @@
+package com.novaime.android.engine
+
+import com.novaime.android.model.CandidateOption
+import com.novaime.android.model.Chunk
+import com.novaime.android.model.ChunkConfidence
+import com.novaime.android.settings.PinyinScheme
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * 两阶段高精度本地整句解码引擎（与电脑端 Nova 星语架构对齐）：
+ *
+ * - **Stage-1（`< 2 ms`）**：142k 万象+Nova 词库 + 35k Bigram + 持久化用户词库自学习 + DAG 音节格 / 4 套官方双拼，
+ *   通过校准后的 Beam Viterbi 生成 Top-K 多样化整句候选路径。
+ * - **Stage-2（内置 `ggml` + `gpt2.gguf` `TreeLM` 神经网络重排）**：
+ *   当本地神经网络就绪时，对 Stage-1 的 Top-K 完整候选句通过前缀树共享 KV 一次批处理打分，
+ *   真实计算 `log P(sentence | context)` 选出最优整句，并精准标记 `MODEL_REWRITTEN` 与 `LOW_CONFIDENCE`。
+ * - **持久化自学习**：锁定备选或提交整句时，自动沉淀词频、词对 Bigram 与组合新词组到本地文件。
+ */
+class NovaSentenceEngine(
+    private val store: NovaLexiconStore,
+    private val neuralReranker: NeuralSentenceReranker? = null
+) : NovaEngineBridge {
+
+    override val engineName: String
+        get() = when {
+            neuralReranker?.isReady == true -> "${neuralReranker.activeModelName} + 142k 词库"
+            store.isLoaded -> "Nova Viterbi (${store.entryCount / 1000}k 词库 · 神经网络预热中)"
+            else -> "Nova 引擎初始化中…"
+        }
+
+    private val genCounter = AtomicLong(1L)
+
+    /** 神经重排结果 LRU 缓存，避免退格或重复前缀反复触发推理。 */
+    private val neuralScoreCache = object : LinkedHashMap<String, FloatArray>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?): Boolean = size > 128
+    }
+
+    private data class SyllableNode(
+        val rawText: String,
+        val rawRange: IntRange,
+        val canonicalSyllables: List<String>,
+        val isIncomplete: Boolean = false
+    )
+
+    private data class LatticeEdge(
+        val startNode: Int,
+        val endNode: Int,
+        val word: String,
+        val score: Int,
+        val baseUnigramScore: Int,
+        val candidates: List<LexiconEntry>,
+        val rawRange: IntRange,
+        val rawPinyin: String,
+        val canonicalKey: String,
+        val isUnknown: Boolean = false
+    )
+
+    private data class BeamState(
+        val score: Int,
+        val lastWord: String?,
+        val prevState: BeamState?,
+        val edge: LatticeEdge?,
+        val bigramApplied: Int = 0
+    )
+
+    override fun decodeSentence(
+        rawInput: String,
+        previousChunks: List<Chunk>,
+        options: EngineOptions
+    ): DecodeResult {
+        val clean = rawInput.lowercase().filter { it in 'a'..'z' || it == '\'' }
+        if (clean.isEmpty()) {
+            return DecodeResult("", emptyList(), null)
+        }
+        store.ensureLoaded()
+        val gen = genCounter.incrementAndGet()
+
+        val keptPrefix = mutableListOf<Chunk>()
+        var preservedEndOffset = 0
+
+        // 1. 优先保留所有前置手动锁定词块（isLocked）
+        var prefixIdx = 0
+        while (prefixIdx < previousChunks.size) {
+            val chunk = previousChunks[prefixIdx]
+            if (!chunk.isLocked) break
+            val expectedLen = chunk.rawPinyin.length
+            if (clean.length >= preservedEndOffset + expectedLen &&
+                clean.substring(preservedEndOffset, preservedEndOffset + expectedLen) == chunk.rawPinyin
+            ) {
+                keptPrefix.add(chunk.copy(rawRange = preservedEndOffset until (preservedEndOffset + expectedLen)))
+                preservedEndOffset += expectedLen
+                prefixIdx++
+            } else {
+                break
+            }
+        }
+
+        // 2. 神经网络前缀稳定器（Prefix Stabilizer）：
+        // 连续向后打字或退格时，保留前面已经过 Stage-2 神经模型优化过的词块，
+        // 只对末尾新输入的音节运行 Stage-1 极速续写，彻底杜绝「每敲一字前文闪回粗糙 Stage-1 句意」的来回波动！
+        while (prefixIdx < previousChunks.size) {
+            val chunk = previousChunks[prefixIdx]
+            if (!chunk.isNeuralRefined) break
+            val expectedLen = chunk.rawPinyin.length
+            val chunkEnd = preservedEndOffset + expectedLen
+            if (expectedLen <= 0 || clean.length < chunkEnd) break
+            if (clean.substring(preservedEndOffset, chunkEnd) != chunk.rawPinyin) break
+
+            val isLastPrevChunk = prefixIdx == previousChunks.lastIndex
+            val canPreserveSafely = if (!isLastPrevChunk) {
+                // 非末尾词块：只要原始码前缀完全匹配即可安全稳固保留
+                true
+            } else if (clean.length == chunkEnd) {
+                // 与原串完全一致
+                true
+            } else {
+                // 末尾词块后面新增了字符：若新字符不可能并入该词块最后一个音节（如双拼偶数位已完整、或全拼无法组成合法音节前缀），照样稳固保留！
+                !canCharExtendLastSyllable(chunk.rawPinyin, clean[chunkEnd], options.pinyinScheme)
+            }
+            if (!canPreserveSafely) break
+
+            keptPrefix.add(chunk.copy(rawRange = preservedEndOffset until chunkEnd))
+            preservedEndOffset = chunkEnd
+            prefixIdx++
+        }
+
+        val tailRaw = clean.substring(preservedEndOffset)
+        val prefixText = keptPrefix.joinToString("") { it.text }
+        val fullContextBefore = (options.contextBeforeCursor + prefixText).takeLast(24)
+        val leftContextWord = keptPrefix.lastOrNull()?.text ?: extractLastWordFromContext(options.contextBeforeCursor)
+
+        val decodedTail = if (tailRaw.isEmpty()) {
+            emptyList()
+        } else {
+            decodeSegment(
+                segment = tailRaw,
+                baseOffset = preservedEndOffset,
+                leftContextWord = leftContextWord,
+                fullContextBefore = fullContextBefore,
+                options = options,
+                gen = gen,
+                allowNeuralRerank = false
+            )
+        }
+
+        val combined = attachBoundaryFlags(keptPrefix + decodedTail, options.pinyinScheme)
+        return DecodeResult(rawInput = clean, chunks = combined, redecodedFromIndex = null)
+    }
+
+    /**
+     * 判断新敲入的单个字母 `nextChar` 是否有可能延长前一个词块的最后一个音节。
+     * - 双拼下若前词块编码为偶数位，则音节已严格闭合，新字母必然开启新音节（返回 false）。
+     * - 全拼下仅当「末音节 + nextChar」仍是合法拼音音节前缀时才返回 true（如 `sha` + `n`、`shan` + `g`）。
+     */
+    private fun canCharExtendLastSyllable(
+        chunkRaw: String,
+        nextChar: Char,
+        scheme: PinyinScheme
+    ): Boolean {
+        if (chunkRaw.isEmpty() || nextChar == '\'') return false
+        if (scheme.isShuangpin) {
+            return chunkRaw.length % 2 != 0
+        }
+        val syls = splitQuanpinRaw(chunkRaw)
+        val lastSyl = syls.lastOrNull() ?: return true
+        return store.isSyllablePrefix(lastSyl + nextChar)
+    }
+
+    /**
+     * Stage-2 后台异步神经网络精排（与电脑端 Nova 一致）：
+     * 优先调用 `beamDecode()` 直接在 `gpt2.gguf` + `charmap.tsv` 上执行字符级增量前缀树 Beam Search
+     * （绕过 Stage-1 分词错误，长句准确率与电脑端完全看齐，且复用 KV-Cache 单音节仅 ~4ms）；
+     * 若当前模型为混合/通用 BPE 模型则自动回退到 `scoreCandidates()` 整句重排。
+     */
+    override fun refineWithNeuralLm(
+        rawInput: String,
+        currentChunks: List<Chunk>,
+        options: EngineOptions
+    ): DecodeResult? {
+        val reranker = neuralReranker ?: return null
+        if (!reranker.isReady) return null
+        val clean = rawInput.lowercase().filter { it in 'a'..'z' || it == '\'' }
+        if (clean.length < 2 || currentChunks.isEmpty()) return null
+        store.ensureLoaded()
+
+        // 1. 优先尝试电脑端同源的 GPT-2 字符级前缀树 Beam Search（完全消除长句分词退化！）
+        val beamDecoded = tryCharacterLevelNeuralBeam(clean, currentChunks, options, reranker)
+        if (beamDecoded != null) {
+            return beamDecoded
+        }
+
+        // 2. 回退：仅用于通用/混合 BPE 模型（Qwen3 Large/Ultra）对 Stage-1 候选句整句打分重排。
+        // 先探针确认该路径真正能由神经网络打分，避免无效/半截音节触发 Stage-1 覆盖已精排前文！
+        val keptLocked = mutableListOf<Chunk>()
+        var lockedEndOffset = 0
+        for (chunk in currentChunks) {
+            if (!chunk.isLocked) break
+            val expectedLen = chunk.rawPinyin.length
+            if (clean.length >= lockedEndOffset + expectedLen &&
+                clean.substring(lockedEndOffset, lockedEndOffset + expectedLen) == chunk.rawPinyin
+            ) {
+                keptLocked.add(chunk)
+                lockedEndOffset += expectedLen
+            } else {
+                break
+            }
+        }
+
+        val tailRaw = clean.substring(lockedEndOffset)
+        if (tailRaw.isEmpty()) return null
+        val lockedText = keptLocked.joinToString("") { it.text }
+        val fullContextBefore = (options.contextBeforeCursor + lockedText).takeLast(20)
+        val leftContextWord = keptLocked.lastOrNull()?.text ?: extractLastWordFromContext(options.contextBeforeCursor)
+
+        val gen = genCounter.incrementAndGet()
+        val (refinedTail, scoredByNeural) = decodeSegmentWithNeuralFlag(
+            segment = tailRaw,
+            baseOffset = lockedEndOffset,
+            leftContextWord = leftContextWord,
+            fullContextBefore = fullContextBefore,
+            options = options,
+            gen = gen,
+            allowNeuralRerank = true
+        )
+        // 若 scoreCandidates 未真正返回有效神经打分（例如半截音节导致字符级 Beam 暂跳过），绝不拿粗糙 Stage-1 覆盖现有精排结果！
+        if (!scoredByNeural) {
+            return null
+        }
+        val markedTail = refinedTail.map { it.copy(isNeuralRefined = true) }
+        val combined = attachBoundaryFlags(keptLocked + markedTail, options.pinyinScheme)
+        val oldSentence = currentChunks.joinToString("") { it.text }
+        val newSentence = combined.joinToString("") { it.text }
+        val anyUnmarked = currentChunks.any { !it.isLocked && !it.isNeuralRefined }
+        if (newSentence == oldSentence && !anyUnmarked) {
+            return null
+        }
+        val firstDiffIdx = if (newSentence == oldSentence) null else keptLocked.size
+        return DecodeResult(
+            rawInput = clean,
+            chunks = combined,
+            redecodedFromIndex = firstDiffIdx
+        )
+    }
+
+    private data class AlignedSyllable(
+        val zrmCode: String,
+        val fullPinyin: String,
+        val rawText: String,
+        val rawRange: IntRange,
+        val lockedChar: String
+    )
+
+    private fun tryCharacterLevelNeuralBeam(
+        cleanRaw: String,
+        currentChunks: List<Chunk>,
+        options: EngineOptions,
+        reranker: NeuralSentenceReranker
+    ): DecodeResult? {
+        val aligned = alignChunksToZrmSyllables(currentChunks, options.pinyinScheme) ?: return null
+        if (aligned.size < 2) return null
+
+        val zrmCodes = aligned.map { it.zrmCode }
+        val lockedChars = aligned.map { it.lockedChar }
+        val contextBefore = options.contextBeforeCursor.takeLast(20)
+
+        val beams = reranker.beamDecode(
+            contextBefore = contextBefore,
+            zrmCodes = zrmCodes,
+            lockedChars = lockedChars,
+            beamWidth = 12
+        ) ?: return null
+
+        val topBeam = beams.firstOrNull() ?: return null
+        if (topBeam.sentence.length != aligned.size) return null
+
+        // 计算 Top-8 GPT-2 路径的 Softmax 概率权重（用于与电脑端一致的词块置信度/不确定度计算）
+        val maxLp = beams.maxOf { it.logProb }
+        val weights = beams.map { kotlin.math.exp((it.logProb - maxLp).toDouble()) }
+        val weightSum = weights.sum().coerceAtLeast(1e-9)
+        val beamProbs = weights.map { it / weightSum }
+
+        // 对 GPT-2 字符级最优整句按 191k 词库切分为自然可读的词块（保留用户已锁定词块边界，并做前文抗抖动滞回）
+        val gen = genCounter.incrementAndGet()
+        val stage1Text = currentChunks.joinToString("") { it.text }
+        val prevNeuralChars = extractPreviousNeuralCharMap(currentChunks, aligned.size)
+        val resegmented = resegmentBeamIntoChunks(
+            topSentence = topBeam.sentence,
+            beams = beams,
+            beamProbs = beamProbs,
+            aligned = aligned,
+            stage1Text = stage1Text,
+            prevNeuralChars = prevNeuralChars,
+            options = options,
+            gen = gen
+        )
+
+        val withFlags = attachBoundaryFlags(resegmented, options.pinyinScheme)
+        val firstDiffIdx = withFlags.indices.firstOrNull { idx ->
+            val old = currentChunks.getOrNull(idx)
+            old == null || old.text != withFlags[idx].text || old.confidence != withFlags[idx].confidence
+        }
+        val lengthChanged = withFlags.size != currentChunks.size
+        val anyUnmarked = currentChunks.any { !it.isLocked && !it.isNeuralRefined }
+        if (firstDiffIdx == null && !lengthChanged && !anyUnmarked) {
+            return null
+        }
+
+        return DecodeResult(
+            rawInput = cleanRaw,
+            chunks = withFlags,
+            redecodedFromIndex = if (firstDiffIdx != null || lengthChanged) (firstDiffIdx ?: 0) else null
+        )
+    }
+
+    /**
+     * 提取上一帧已经过 Stage-2 神经精排的逐字字符数组（未精排位置为 null），供抗抖动滞回判断使用。
+     */
+    private fun extractPreviousNeuralCharMap(chunks: List<Chunk>, totalSyllables: Int): Array<Char?> {
+        val arr = arrayOfNulls<Char>(totalSyllables)
+        var cursor = 0
+        for (c in chunks) {
+            val len = c.text.length
+            if (c.isNeuralRefined || c.isLocked) {
+                for (k in 0 until len) {
+                    if (cursor + k < totalSyllables) {
+                        arr[cursor + k] = c.text[k]
+                    }
+                }
+            }
+            cursor += len
+        }
+        return arr
+    }
+
+    /**
+     * 将当前全拼或双拼词块对齐为逐音节的 2 位 ZRM 编码流（供 `charmap.tsv` 驱动的 GPT-2 Beam Search 使用）。
+     */
+    private fun alignChunksToZrmSyllables(
+        chunks: List<Chunk>,
+        scheme: PinyinScheme
+    ): List<AlignedSyllable>? {
+        val out = ArrayList<AlignedSyllable>(chunks.size * 2)
+        val spTable = if (scheme.isShuangpin) store.shuangpinTable(scheme) else null
+
+        for (chunk in chunks) {
+            val raw = chunk.rawPinyin
+            if (raw.isEmpty()) continue
+            val isLockedHan = chunk.isLocked && chunk.text.all { it.code in 0x4E00..0x9FFF }
+
+            if (scheme.isShuangpin && spTable != null) {
+                val tokens = spTable.decodeStream(raw)
+                // 存在末位不完整声母或非法码时暂不触发整句字符级 Beam，等待敲完该音节
+                if (tokens.isEmpty() || tokens.any { !it.isComplete || it.syllables.isEmpty() }) {
+                    return null
+                }
+                for ((ti, tok) in tokens.withIndex()) {
+                    val fullPy = tok.syllables.first()
+                    val zrm = if (scheme == PinyinScheme.ZRM_SHUANGPIN) {
+                        tok.code
+                    } else {
+                        store.syllableToZrmCode(fullPy) ?: return null
+                    }
+                    val pin = if (isLockedHan && tokens.size == chunk.text.length) {
+                        chunk.text[ti].toString()
+                    } else ""
+                    out.add(
+                        AlignedSyllable(
+                            zrmCode = zrm,
+                            fullPinyin = fullPy,
+                            rawText = tok.code,
+                            rawRange = (chunk.rawRange.first + tok.rawRange.first)..(chunk.rawRange.first + tok.rawRange.last),
+                            lockedChar = pin
+                        )
+                    )
+                }
+            } else {
+                val syls = splitQuanpinRaw(raw)
+                if (syls.isEmpty() || syls.any { !store.isValidSyllable(it) }) return null
+                var cursor = chunk.rawRange.first
+                for ((si, syl) in syls.withIndex()) {
+                    val zrm = store.syllableToZrmCode(syl) ?: return null
+                    val pin = if (isLockedHan && syls.size == chunk.text.length) {
+                        chunk.text[si].toString()
+                    } else ""
+                    out.add(
+                        AlignedSyllable(
+                            zrmCode = zrm,
+                            fullPinyin = syl,
+                            rawText = syl,
+                            rawRange = cursor until (cursor + syl.length),
+                            lockedChar = pin
+                        )
+                    )
+                    cursor += syl.length
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * 对 GPT-2 字符级最优输出做词库自然切分，并聚合：
+     * - Top-8 GPT-2 Beam 备选（按神经概率排序）
+     * - 191k 词库全量同音词（最多 26 词）
+     * - 首音节单字拆解（确保二级选词栏永远有足够候选）
+     */
+    private fun resegmentBeamIntoChunks(
+        topSentence: String,
+        beams: List<NeuralBeamHypothesis>,
+        beamProbs: List<Double>,
+        aligned: List<AlignedSyllable>,
+        stage1Text: String,
+        prevNeuralChars: Array<Char?>,
+        options: EngineOptions,
+        gen: Long
+    ): List<Chunk> {
+        val n = aligned.size
+        val result = ArrayList<Chunk>()
+        var i = 0
+        while (i < n) {
+            // 若当前位置为已锁定字符，合并连续已锁定段
+            val isLocked = aligned[i].lockedChar.isNotEmpty()
+            var spanLen = 1
+
+            if (isLocked) {
+                while (i + spanLen < n && spanLen < 4 && aligned[i + spanLen].lockedChar.isNotEmpty()) {
+                    val candidateWord = topSentence.substring(i, i + spanLen + 1)
+                    val pyKey = (i until i + spanLen + 1).joinToString(" ") { aligned[it].fullPinyin }
+                    if (store.lookupExact(pyKey).any { it.word == candidateWord }) {
+                        spanLen++
+                    } else break
+                }
+            } else {
+                // 最长合法词库词匹配（2..4 字），保证自然可读词块（如「这对」「使用」「体验」「来说」「简直」「极其」「糟糕」）
+                val maxTry = minOf(4, n - i)
+                for (len in maxTry downTo 2) {
+                    if ((i until i + len).any { aligned[it].lockedChar.isNotEmpty() }) continue
+                    val word = topSentence.substring(i, i + len)
+                    val pyKey = (i until i + len).joinToString(" ") { aligned[it].fullPinyin }
+                    if (store.lookupExact(pyKey).any { it.word == word }) {
+                        spanLen = len
+                        break
+                    }
+                }
+            }
+
+            val end = i + spanLen
+            var word = topSentence.substring(i, end)
+            val rawPiece = (i until end).joinToString("") { aligned[it].rawText }
+            val rawRange = aligned[i].rawRange.first..aligned[end - 1].rawRange.last
+            val canonicalKey = (i until end).joinToString(" ") { aligned[it].fullPinyin }
+
+            // 计算 Top-12 GPT-2 路径对该词块的一致性概率 share
+            var agreeShare = 0.0
+            val beamAlts = LinkedHashMap<String, Double>()
+            for (b in beams.indices) {
+                val seg = beams[b].sentence.substring(i, end)
+                val p = beamProbs[b]
+                if (seg == word) agreeShare += p
+                beamAlts[seg] = (beamAlts[seg] ?: 0.0) + p
+            }
+
+            // 抗抖动滞回（Anti-Oscillation Hysteresis）：
+            // 对已经位于句中较靠前位置（距句尾 >= 2 字）且此前已经过神经精排的词块，
+            // 若原展示词仍在 Beam 候选内且新词概率优势不足 18%，优先保持句意稳定不来回翻跳！
+            if (!isLocked && end <= n - 2) {
+                val hasFullPrev = (i until end).all { prevNeuralChars[it] != null }
+                if (hasFullPrev) {
+                    val prevSlice = buildString(spanLen) {
+                        for (k in i until end) append(prevNeuralChars[k]!!)
+                    }
+                    if (prevSlice != word) {
+                        val prevProb = beamAlts[prevSlice] ?: 0.0
+                        if (prevProb > 0.0 && (agreeShare - prevProb) < 0.18) {
+                            word = prevSlice
+                            agreeShare = prevProb
+                        }
+                    }
+                }
+            }
+
+            val stage1Slice = if (stage1Text.length == n) stage1Text.substring(i, end) else null
+            val rewrittenByNeural = stage1Slice != null && stage1Slice != word
+            val confidence = when {
+                isLocked -> ChunkConfidence.LOCKED
+                agreeShare < 0.38 -> ChunkConfidence.LOW_CONFIDENCE
+                rewrittenByNeural -> ChunkConfidence.MODEL_REWRITTEN
+                else -> ChunkConfidence.HIGH_CONFIDENCE
+            }
+
+            // 合并丰富候选：GPT-2 Beam 备选 -> 191k 词库全量同音词 -> 单字拆解兜底（最多 28 项）
+            val seen = LinkedHashSet<String>()
+            val cands = ArrayList<CandidateOption>(28)
+            fun pushCand(text: String, share: Int, recommended: Boolean = false) {
+                if (text.isNotEmpty() && seen.add(text) && cands.size < 28) {
+                    cands.add(CandidateOption(text, share, recommended))
+                }
+            }
+
+            pushCand(word, (agreeShare * 100).toInt().coerceIn(50, 99), recommended = true)
+            beamAlts.entries
+                .sortedByDescending { it.value }
+                .forEach { (altWord, prob) ->
+                    pushCand(altWord, (prob * 100).toInt().coerceIn(5, 95))
+                }
+            lookupWithOptionalFuzzy(canonicalKey, options.fuzzyPinyin).forEach { entry ->
+                pushCand(entry.word, (75 - cands.size * 3).coerceAtLeast(8))
+            }
+            // 追加首音节高频单字（支持从词块直接改首字）
+            if (spanLen >= 2) {
+                store.lookupExact(aligned[i].fullPinyin).take(8).forEach { single ->
+                    pushCand(single.word, 10)
+                }
+            }
+
+            result.add(
+                Chunk(
+                    id = "nb_${rawRange.first}_${rawPiece}_${i}_$gen",
+                    text = word,
+                    rawPinyin = rawPiece,
+                    rawRange = rawRange,
+                    confidence = confidence,
+                    isLocked = isLocked,
+                    candidates = cands,
+                    decodeGeneration = gen,
+                    isNeuralRefined = true
+                )
+            )
+            i = end
+        }
+        return result
+    }
+
+    override fun lockChunkAndRedecodeRight(
+        rawInput: String,
+        currentChunks: List<Chunk>,
+        chunkIndex: Int,
+        chosenText: String,
+        options: EngineOptions
+    ): DecodeResult {
+        if (chunkIndex !in currentChunks.indices) {
+            return DecodeResult(rawInput, currentChunks, null)
+        }
+        store.ensureLoaded()
+        val target = currentChunks[chunkIndex]
+
+        // 词库自学习：强记录用户主动点选的词及其前驱搭配
+        store.recordUserWordSelection(chosenText, weight = 3)
+        currentChunks.getOrNull(chunkIndex - 1)?.let { prev ->
+            store.recordUserBigram(prev.text, chosenText, weight = 2)
+        }
+        toSpaceSeparatedPinyin(target.rawPinyin, options.pinyinScheme)?.let { pyKey ->
+            if (chosenText.length in 2..6) {
+                store.recordUserPhrase(pyKey, chosenText, weight = 2)
+            }
+        }
+
+        val gen = genCounter.incrementAndGet()
+        val updatedCandidates = buildList {
+            add(CandidateOption(chosenText, share = 100, isModelRecommended = false))
+            target.candidates.filter { it.text != chosenText }.forEach { add(it) }
+        }
+        val lockedChunk = target.copy(
+            text = chosenText,
+            confidence = ChunkConfidence.LOCKED,
+            isLocked = true,
+            candidates = updatedCandidates
+        )
+
+        val leftAndLocked = currentChunks.take(chunkIndex) + lockedChunk
+        val rightOld = currentChunks.drop(chunkIndex + 1)
+        if (rightOld.isEmpty()) {
+            return DecodeResult(
+                rawInput = rawInput,
+                chunks = attachBoundaryFlags(leftAndLocked, options.pinyinScheme),
+                redecodedFromIndex = null
+            )
+        }
+
+        val rightStart = rightOld.first().rawRange.first
+        val rightRaw = rightOld.joinToString("") { it.rawPinyin }
+        val lockedSentencePrefix = leftAndLocked.joinToString("") { it.text }
+        val fullContext = (options.contextBeforeCursor + lockedSentencePrefix).takeLast(24)
+
+        val redecodedRight = decodeSegment(
+            segment = rightRaw,
+            baseOffset = rightStart,
+            leftContextWord = chosenText,
+            fullContextBefore = fullContext,
+            options = options,
+            gen = gen,
+            allowNeuralRerank = false
+        )
+
+        val combined = attachBoundaryFlags(leftAndLocked + redecodedRight, options.pinyinScheme)
+        return DecodeResult(
+            rawInput = rawInput,
+            chunks = combined,
+            redecodedFromIndex = chunkIndex + 1
+        )
+    }
+
+    override fun adjustChunkBoundary(
+        rawInput: String,
+        currentChunks: List<Chunk>,
+        chunkIndex: Int,
+        direction: BoundaryDirection,
+        options: EngineOptions
+    ): BoundaryAdjustResult {
+        if (chunkIndex !in currentChunks.indices) {
+            return BoundaryAdjustResult(rawInput, currentChunks, 0, changed = false)
+        }
+        store.ensureLoaded()
+        val gen = genCounter.incrementAndGet()
+
+        return when (direction) {
+            BoundaryDirection.MERGE_LEFT -> {
+                if (chunkIndex <= 0) {
+                    return BoundaryAdjustResult(rawInput, currentChunks, chunkIndex, changed = false)
+                }
+                val left = currentChunks[chunkIndex - 1]
+                val curr = currentChunks[chunkIndex]
+                val mergedRaw = left.rawPinyin + curr.rawPinyin
+                val mergedRange = left.rawRange.first..curr.rawRange.last
+                val prevWord = currentChunks.getOrNull(chunkIndex - 2)?.text
+
+                val mergedChunk = decodeSingleForcedChunk(
+                    rawPinyin = mergedRaw,
+                    rawRange = mergedRange,
+                    leftContextWord = prevWord,
+                    options = options,
+                    gen = gen
+                )
+                val newList = buildList {
+                    addAll(currentChunks.take(chunkIndex - 1))
+                    add(mergedChunk)
+                    addAll(currentChunks.drop(chunkIndex + 1))
+                }
+                BoundaryAdjustResult(
+                    rawInput = rawInput,
+                    chunks = attachBoundaryFlags(newList, options.pinyinScheme),
+                    focusedChunkIndex = chunkIndex - 1,
+                    changed = true
+                )
+            }
+
+            BoundaryDirection.SPLIT_RIGHT -> {
+                val curr = currentChunks[chunkIndex]
+                val splitPair = splitRawAtLastSyllable(curr.rawPinyin, options.pinyinScheme)
+                    ?: return BoundaryAdjustResult(rawInput, currentChunks, chunkIndex, changed = false)
+
+                val (leftRaw, rightRaw) = splitPair
+                val splitAt = curr.rawRange.first + leftRaw.length
+                val prevWord = currentChunks.getOrNull(chunkIndex - 1)?.text
+
+                val leftChunk = decodeSingleForcedChunk(
+                    rawPinyin = leftRaw,
+                    rawRange = curr.rawRange.first until splitAt,
+                    leftContextWord = prevWord,
+                    options = options,
+                    gen = gen
+                )
+                val rightChunk = decodeSingleForcedChunk(
+                    rawPinyin = rightRaw,
+                    rawRange = splitAt..curr.rawRange.last,
+                    leftContextWord = leftChunk.text,
+                    options = options,
+                    gen = gen
+                )
+
+                val newList = buildList {
+                    addAll(currentChunks.take(chunkIndex))
+                    add(leftChunk)
+                    add(rightChunk)
+                    addAll(currentChunks.drop(chunkIndex + 1))
+                }
+                BoundaryAdjustResult(
+                    rawInput = rawInput,
+                    chunks = attachBoundaryFlags(newList, options.pinyinScheme),
+                    focusedChunkIndex = chunkIndex,
+                    changed = true
+                )
+            }
+        }
+    }
+
+    override fun editChunkRawPinyin(
+        rawInput: String,
+        currentChunks: List<Chunk>,
+        chunkIndex: Int,
+        newRawPinyin: String,
+        options: EngineOptions
+    ): RawPinyinEditResult {
+        if (chunkIndex !in currentChunks.indices) {
+            return RawPinyinEditResult(rawInput, currentChunks, 0)
+        }
+        store.ensureLoaded()
+        val cleanPiece = newRawPinyin.lowercase().filter { it in 'a'..'z' }
+        val gen = genCounter.incrementAndGet()
+
+        val prefixChunks = currentChunks.take(chunkIndex)
+        val suffixChunks = currentChunks.drop(chunkIndex + 1)
+
+        val rebuiltRaw = buildString {
+            prefixChunks.forEach { append(it.rawPinyin) }
+            append(cleanPiece)
+            suffixChunks.forEach { append(it.rawPinyin) }
+        }
+
+        if (cleanPiece.isEmpty()) {
+            val remaining = recomputeRanges(prefixChunks + suffixChunks)
+            return RawPinyinEditResult(
+                rawInput = rebuiltRaw,
+                chunks = attachBoundaryFlags(remaining, options.pinyinScheme),
+                focusedChunkIndex = (chunkIndex - 1).coerceIn(0, (remaining.lastIndex).coerceAtLeast(0))
+            )
+        }
+
+        val prefixLen = prefixChunks.sumOf { it.rawPinyin.length }
+        val leftContext = prefixChunks.lastOrNull()?.text
+        val fullCtx = (options.contextBeforeCursor + prefixChunks.joinToString("") { it.text }).takeLast(24)
+        val tailSegment = cleanPiece + suffixChunks.joinToString("") { it.rawPinyin }
+        val redecodedTail = decodeSegment(
+            segment = tailSegment,
+            baseOffset = prefixLen,
+            leftContextWord = leftContext,
+            fullContextBefore = fullCtx,
+            options = options,
+            gen = gen,
+            allowNeuralRerank = false
+        )
+
+        val combined = attachBoundaryFlags(prefixChunks + redecodedTail, options.pinyinScheme)
+        return RawPinyinEditResult(
+            rawInput = rebuiltRaw,
+            chunks = combined,
+            focusedChunkIndex = chunkIndex.coerceIn(0, (combined.lastIndex).coerceAtLeast(0))
+        )
+    }
+
+    /**
+     * 持久化词库自学习：整句上屏时，学习每个词块频率、相邻词对 Bigram，以及 2–4 字高频组合新词！
+     */
+    override fun onCommitSentence(committedText: String, chunks: List<Chunk>) {
+        if (chunks.isEmpty()) return
+        for (i in chunks.indices) {
+            val c = chunks[i]
+            if (c.text.length in 1..4) {
+                store.recordUserWordSelection(c.text, weight = if (c.isLocked) 3 else 1)
+            }
+            if (i > 0) {
+                val prev = chunks[i - 1]
+                store.recordUserBigram(prev.text, c.text, weight = 1)
+                // 当用户组合出 2~4 字新短语且含手动锁定词时，自动学入个人词库
+                val combinedWord = prev.text + c.text
+                if ((prev.isLocked || c.isLocked) && combinedWord.length in 2..4) {
+                    val py1 = inferCanonicalPinyin(prev.rawPinyin)
+                    val py2 = inferCanonicalPinyin(c.rawPinyin)
+                    if (py1 != null && py2 != null) {
+                        store.recordUserPhrase("$py1 $py2", combinedWord, weight = 1)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun resetSession() = Unit
+
+    // -------------------------------------------------------------------------
+    // Stage-1 (Viterbi Beam) + Stage-2 (ggml TreeLM 神经网络重排)
+    // -------------------------------------------------------------------------
+
+    private fun decodeSegment(
+        segment: String,
+        baseOffset: Int,
+        leftContextWord: String?,
+        fullContextBefore: String,
+        options: EngineOptions,
+        gen: Long,
+        allowNeuralRerank: Boolean
+    ): List<Chunk> = decodeSegmentWithNeuralFlag(
+        segment = segment,
+        baseOffset = baseOffset,
+        leftContextWord = leftContextWord,
+        fullContextBefore = fullContextBefore,
+        options = options,
+        gen = gen,
+        allowNeuralRerank = allowNeuralRerank
+    ).first
+
+    private fun decodeSegmentWithNeuralFlag(
+        segment: String,
+        baseOffset: Int,
+        leftContextWord: String?,
+        fullContextBefore: String,
+        options: EngineOptions,
+        gen: Long,
+        allowNeuralRerank: Boolean
+    ): Pair<List<Chunk>, Boolean> {
+        if (segment.isEmpty()) return emptyList<Chunk>() to false
+
+        val endBeams: List<BeamState> = if (options.pinyinScheme.isShuangpin) {
+            val table = store.shuangpinTable(options.pinyinScheme)
+            if (table != null) {
+                val tokens = table.decodeStream(segment)
+                val nodes = tokens.map { tok ->
+                    SyllableNode(
+                        rawText = tok.code,
+                        rawRange = (baseOffset + tok.rawRange.first)..(baseOffset + tok.rawRange.last),
+                        canonicalSyllables = tok.syllables,
+                        isIncomplete = !tok.isComplete
+                    )
+                }
+                solveViterbiBeamsOverNodes(nodes, leftContextWord, options)
+            } else {
+                solveQuanpinBeams(segment, baseOffset, leftContextWord, options)
+            }
+        } else {
+            solveQuanpinBeams(segment, baseOffset, leftContextWord, options)
+        }
+
+        if (endBeams.isEmpty()) return emptyList<Chunk>() to false
+        val sortedBeams = endBeams.sortedByDescending { it.score }
+
+        val reranker = neuralReranker
+        var scoredByNeural = false
+        val (winningBeam, neuralRewritten, neuralMargin) = if (allowNeuralRerank &&
+            reranker != null &&
+            reranker.isReady &&
+            sortedBeams.size >= 2
+        ) {
+            // 送入 Top-10 差异化完整候选句供 Qwen3 Large/Ultra 整句重排
+            val res = rerankWithNeuralLm(sortedBeams.take(10), fullContextBefore, reranker)
+            if (res != null) {
+                scoredByNeural = true
+                res
+            } else {
+                Triple(sortedBeams.first(), false, 10f)
+            }
+        } else {
+            Triple(sortedBeams.first(), false, 10f)
+        }
+
+        val chunks = materializeChunksFromBeam(
+            bestEnd = winningBeam,
+            stage1TopEnd = sortedBeams.first(),
+            neuralRewritten = neuralRewritten,
+            neuralMargin = neuralMargin,
+            options = options,
+            gen = gen
+        )
+        return chunks to scoredByNeural
+    }
+
+    private fun rerankWithNeuralLm(
+        beams: List<BeamState>,
+        contextBefore: String,
+        reranker: NeuralSentenceReranker
+    ): Triple<BeamState, Boolean, Float>? {
+        val sentences = beams.map { beamToSentence(it) }
+        val distinctIndices = ArrayList<Int>(beams.size)
+        val distinctSentences = ArrayList<String>(beams.size)
+        val seen = HashSet<String>()
+        for (i in sentences.indices) {
+            if (sentences[i].isNotEmpty() && seen.add(sentences[i])) {
+                distinctIndices.add(i)
+                distinctSentences.add(sentences[i])
+            }
+        }
+        if (distinctSentences.size < 2) {
+            return null
+        }
+
+        val cacheKey = "$contextBefore\u0000${distinctSentences.joinToString("\u0001")}"
+        val lmScores = synchronized(neuralScoreCache) { neuralScoreCache[cacheKey] }
+            ?: reranker.scoreCandidates(contextBefore, distinctSentences)?.also { fresh ->
+                synchronized(neuralScoreCache) { neuralScoreCache[cacheKey] = fresh }
+            }
+            ?: return null
+
+        // 融合神经语言模型对数似然与轻微的词典/用户先验（防止生僻字或乱拆）
+        val stage1TopScore = beams[distinctIndices[0]].score
+        var bestIdx = 0
+        var bestCombined = Float.NEGATIVE_INFINITY
+        var secondCombined = Float.NEGATIVE_INFINITY
+
+        for (k in distinctIndices.indices) {
+            val beam = beams[distinctIndices[k]]
+            val lm = lmScores[k]
+            if (lm < -1e8f) continue
+            val priorDelta = (beam.score - stage1TopScore) * 0.008f
+            val combined = lm + priorDelta
+            if (combined > bestCombined) {
+                secondCombined = bestCombined
+                bestCombined = combined
+                bestIdx = k
+            } else if (combined > secondCombined) {
+                secondCombined = combined
+            }
+        }
+
+        val winner = beams[distinctIndices[bestIdx]]
+        val rewritten = bestIdx != 0
+        val margin = if (secondCombined > -1e8f) (bestCombined - secondCombined) else 10f
+        return Triple(winner, rewritten, margin)
+    }
+
+    private fun beamToSentence(end: BeamState): String {
+        val parts = ArrayList<String>()
+        var cur: BeamState? = end
+        while (cur?.edge != null) {
+            parts.add(cur.edge!!.word)
+            cur = cur.prevState
+        }
+        parts.reverse()
+        return parts.joinToString("")
+    }
+
+    /**
+     * 校准后的全拼 DAG Lattice Beam Search（保留 Top-12 多样化候选路径送入 Stage-2 GPT-2）。
+     */
+    private fun solveQuanpinBeams(
+        segment: String,
+        baseOffset: Int,
+        leftContextWord: String?,
+        options: EngineOptions
+    ): List<BeamState> {
+        val clean = segment.filter { it != '\'' }
+        if (clean.isEmpty()) return emptyList()
+        val n = segment.length
+
+        val syllableSpans = Array(n) { ArrayList<Pair<Int, String>>(4) }
+        for (i in 0 until n) {
+            if (segment[i] == '\'') continue
+            val maxSylLen = minOf(6, n - i)
+            for (len in maxSylLen downTo 1) {
+                val sub = segment.substring(i, i + len)
+                if (sub.contains('\'')) continue
+                if (store.isValidSyllable(sub)) {
+                    syllableSpans[i].add((i + len) to sub)
+                }
+            }
+        }
+
+        val beams = Array<MutableList<BeamState>>(n + 1) { ArrayList() }
+        beams[0].add(BeamState(score = 0, lastWord = leftContextWord, prevState = null, edge = null))
+
+        val maxBeamWidth = 14
+        // 校准后的边界惩罚与多字奖励：避免冷门 3 字词（如「实用性」）粗暴压死高频「是用+星」
+        val wordBoundaryPenalty = -42
+
+        for (i in 0 until n) {
+            if (beams[i].isEmpty()) continue
+
+            if (segment[i] == '\'') {
+                for (st in beams[i]) {
+                    addToBeam(beams[i + 1], st, maxBeamWidth)
+                }
+                continue
+            }
+
+            val outgoingEdges = ArrayList<LatticeEdge>(28)
+
+            // 英文词直出
+            for (engLen in minOf(10, n - i) downTo 2) {
+                val engSub = segment.substring(i, i + engLen)
+                if (engSub.contains('\'')) continue
+                val exactEng = store.lookupExact(engSub)
+                if (exactEng.isNotEmpty() && exactEng.first().word.all { it.isLetter() && it.code < 128 }) {
+                    outgoingEdges.add(
+                        LatticeEdge(
+                            startNode = i,
+                            endNode = i + engLen,
+                            word = exactEng.first().word,
+                            score = exactEng.first().logScore + 35,
+                            baseUnigramScore = exactEng.first().logScore,
+                            candidates = exactEng,
+                            rawRange = (baseOffset + i) until (baseOffset + i + engLen),
+                            rawPinyin = engSub,
+                            canonicalKey = engSub
+                        )
+                    )
+                }
+            }
+
+            val pathSyllables = ArrayList<String>(4)
+            fun dfs(pos: Int, depth: Int) {
+                if (depth > 0) {
+                    val pyKey = pathSyllables.joinToString(" ")
+                    val entries = lookupWithOptionalFuzzy(pyKey, options.fuzzyPinyin)
+                    if (entries.isNotEmpty()) {
+                        val rawPiece = segment.substring(i, pos)
+                        val expandLimit = if (depth == 1) 4 else 3
+                        // 克制的多字奖励，只给高频词适度加成，不再强行压制自然短词组合
+                        val multiCharBonus = when (depth) {
+                            1 -> 0
+                            2 -> 16
+                            3 -> 24
+                            else -> 32
+                        }
+                        for (k in 0 until minOf(expandLimit, entries.size)) {
+                            val e = entries[k]
+                            outgoingEdges.add(
+                                LatticeEdge(
+                                    startNode = i,
+                                    endNode = pos,
+                                    word = e.word,
+                                    score = e.logScore + multiCharBonus,
+                                    baseUnigramScore = e.logScore,
+                                    candidates = entries,
+                                    rawRange = (baseOffset + i) until (baseOffset + pos),
+                                    rawPinyin = rawPiece,
+                                    canonicalKey = pyKey
+                                )
+                            )
+                        }
+                    }
+                }
+                if (depth >= 4 || pos >= n) return
+                var nextPos = pos
+                while (nextPos < n && segment[nextPos] == '\'') nextPos++
+                if (nextPos >= n) return
+
+                val spans = syllableSpans[nextPos]
+                val branchCap = if (depth == 0) 3 else 2
+                for (b in 0 until minOf(branchCap, spans.size)) {
+                    val (endIdx, syl) = spans[b]
+                    pathSyllables.add(syl)
+                    dfs(endIdx, depth + 1)
+                    pathSyllables.removeAt(pathSyllables.lastIndex)
+                }
+            }
+            dfs(i, 0)
+
+            // 简拼兜底
+            if (outgoingEdges.isEmpty() || (i == 0 && n in 2..4)) {
+                for (abbrLen in minOf(4, n - i) downTo 2) {
+                    val sub = segment.substring(i, i + abbrLen)
+                    if (sub.contains('\'')) continue
+                    val abbrHits = store.lookupAbbreviation(sub)
+                    if (abbrHits.isNotEmpty()) {
+                        val top = abbrHits.first()
+                        outgoingEdges.add(
+                            LatticeEdge(
+                                startNode = i,
+                                endNode = i + abbrLen,
+                                word = top.word,
+                                score = top.logScore - 160,
+                                baseUnigramScore = top.logScore,
+                                candidates = abbrHits,
+                                rawRange = (baseOffset + i) until (baseOffset + i + abbrLen),
+                                rawPinyin = sub,
+                                canonicalKey = sub
+                            )
+                        )
+                    }
+                }
+            }
+
+            if (outgoingEdges.isEmpty()) {
+                val chStr = segment.substring(i, i + 1)
+                val prefixHint = lookupPrefixSyllableHint(segment, i)
+                val fallbackWord = prefixHint?.firstOrNull()?.word ?: chStr
+                val fallbackCands = if (!prefixHint.isNullOrEmpty()) {
+                    prefixHint + LexiconEntry(chStr, -900)
+                } else {
+                    listOf(LexiconEntry(chStr, -900))
+                }
+                outgoingEdges.add(
+                    LatticeEdge(
+                        startNode = i,
+                        endNode = i + 1,
+                        word = fallbackWord,
+                        score = -680,
+                        baseUnigramScore = -680,
+                        candidates = fallbackCands,
+                        rawRange = (baseOffset + i) until (baseOffset + i + 1),
+                        rawPinyin = chStr,
+                        canonicalKey = chStr,
+                        isUnknown = true
+                    )
+                )
+            }
+
+            for (state in beams[i]) {
+                for (edge in outgoingEdges) {
+                    val bigram = store.bigramBoost(state.lastWord, edge.word)
+                    val nextScore = state.score + edge.score + wordBoundaryPenalty + bigram
+                    val nextState = BeamState(
+                        score = nextScore,
+                        lastWord = edge.word,
+                        prevState = state,
+                        edge = edge,
+                        bigramApplied = bigram
+                    )
+                    addToBeam(beams[edge.endNode], nextState, maxBeamWidth)
+                }
+            }
+        }
+
+        return beams[n]
+    }
+
+    /**
+     * 校准后的双拼 Viterbi Beam Search（输出 Top-14 候选路径供 Stage-2 神经网络重排）。
+     */
+    private fun solveViterbiBeamsOverNodes(
+        nodes: List<SyllableNode>,
+        leftContextWord: String?,
+        options: EngineOptions
+    ): List<BeamState> {
+        val m = nodes.size
+        if (m == 0) return emptyList()
+
+        val beams = Array<MutableList<BeamState>>(m + 1) { ArrayList() }
+        beams[0].add(BeamState(score = 0, lastWord = leftContextWord, prevState = null, edge = null))
+        val maxBeamWidth = 14
+        val wordBoundaryPenalty = -42
+
+        for (i in 0 until m) {
+            if (beams[i].isEmpty()) continue
+            val outgoingEdges = ArrayList<LatticeEdge>(24)
+
+            val maxSpan = minOf(4, m - i)
+            for (span in 1..maxSpan) {
+                val subNodes = nodes.subList(i, i + span)
+                val rawRange = subNodes.first().rawRange.first..subNodes.last().rawRange.last
+                val rawPiece = subNodes.joinToString("") { it.rawText }
+
+                if (subNodes.any { it.isIncomplete || it.canonicalSyllables.isEmpty() }) {
+                    if (span == 1) {
+                        val node = subNodes.first()
+                        val previewCands = node.canonicalSyllables
+                            .flatMap { store.lookupExact(it).take(2) }
+                            .sortedByDescending { it.logScore }
+                            .take(6)
+                        val word = previewCands.firstOrNull()?.word ?: node.rawText
+                        val cands = if (previewCands.isNotEmpty()) {
+                            previewCands + LexiconEntry(node.rawText, -900)
+                        } else {
+                            listOf(LexiconEntry(node.rawText, -900))
+                        }
+                        outgoingEdges.add(
+                            LatticeEdge(
+                                startNode = i,
+                                endNode = i + 1,
+                                word = word,
+                                score = -620,
+                                baseUnigramScore = -620,
+                                candidates = cands,
+                                rawRange = rawRange,
+                                rawPinyin = rawPiece,
+                                canonicalKey = node.canonicalSyllables.firstOrNull() ?: rawPiece,
+                                isUnknown = true
+                            )
+                        )
+                    }
+                    break
+                }
+
+                val syllableKeys = buildSyllableKeyCombinations(subNodes)
+                val mergedEntries = LinkedHashMap<String, LexiconEntry>()
+                for (pyKey in syllableKeys) {
+                    val found = lookupWithOptionalFuzzy(pyKey, options.fuzzyPinyin)
+                    for (e in found) {
+                        val existing = mergedEntries[e.word]
+                        if (existing == null || e.logScore > existing.logScore) {
+                            mergedEntries[e.word] = e
+                        }
+                    }
+                }
+                val sorted = mergedEntries.values.sortedByDescending { it.logScore }
+                val primaryKey = syllableKeys.firstOrNull() ?: rawPiece
+
+                if (sorted.isNotEmpty()) {
+                    val expandLimit = if (span == 1) 4 else 3
+                    val multiCharBonus = when (span) {
+                        1 -> 0
+                        2 -> 16
+                        3 -> 24
+                        else -> 32
+                    }
+                    for (k in 0 until minOf(expandLimit, sorted.size)) {
+                        val e = sorted[k]
+                        outgoingEdges.add(
+                            LatticeEdge(
+                                startNode = i,
+                                endNode = i + span,
+                                word = e.word,
+                                score = e.logScore + multiCharBonus,
+                                baseUnigramScore = e.logScore,
+                                candidates = sorted,
+                                rawRange = rawRange,
+                                rawPinyin = rawPiece,
+                                canonicalKey = primaryKey
+                            )
+                        )
+                    }
+                } else if (span == 1) {
+                    outgoingEdges.add(
+                        LatticeEdge(
+                            startNode = i,
+                            endNode = i + 1,
+                            word = rawPiece,
+                            score = -680,
+                            baseUnigramScore = -680,
+                            candidates = listOf(LexiconEntry(rawPiece, -900)),
+                            rawRange = rawRange,
+                            rawPinyin = rawPiece,
+                            canonicalKey = primaryKey,
+                            isUnknown = true
+                        )
+                    )
+                }
+            }
+
+            for (state in beams[i]) {
+                for (edge in outgoingEdges) {
+                    val bigram = store.bigramBoost(state.lastWord, edge.word)
+                    val nextScore = state.score + edge.score + wordBoundaryPenalty + bigram
+                    val nextState = BeamState(
+                        score = nextScore,
+                        lastWord = edge.word,
+                        prevState = state,
+                        edge = edge,
+                        bigramApplied = bigram
+                    )
+                    addToBeam(beams[edge.endNode], nextState, maxBeamWidth)
+                }
+            }
+        }
+
+        return beams[m]
+    }
+
+    private fun materializeChunksFromBeam(
+        bestEnd: BeamState,
+        stage1TopEnd: BeamState,
+        neuralRewritten: Boolean,
+        neuralMargin: Float,
+        options: EngineOptions,
+        gen: Long
+    ): List<Chunk> {
+        val steps = extractSteps(bestEnd)
+        val stage1WordsByRange = extractSteps(stage1TopEnd)
+            .associate { it.edge!!.rawRange to it.edge!!.word }
+
+        return steps.mapIndexed { idx, step ->
+            val edge = step.edge!!
+            val sortedCands = edge.candidates
+            val topUnigram = sortedCands.firstOrNull()
+            val secondUnigram = sortedCands.getOrNull(1)
+            val margin = if (topUnigram != null && secondUnigram != null) {
+                topUnigram.logScore - secondUnigram.logScore
+            } else {
+                200
+            }
+
+            val flippedByNeural = neuralRewritten && stage1WordsByRange[edge.rawRange] != edge.word
+            val confidence = when {
+                edge.isUnknown -> ChunkConfidence.LOW_CONFIDENCE
+                flippedByNeural -> ChunkConfidence.MODEL_REWRITTEN
+                topUnigram != null && edge.word != topUnigram.word && step.bigramApplied > 0 ->
+                    ChunkConfidence.MODEL_REWRITTEN
+                neuralMargin < 0.85f && edge.word.length == 1 && sortedCands.size > 1 ->
+                    ChunkConfidence.LOW_CONFIDENCE
+                margin < 22 && step.bigramApplied < 60 && edge.word.length == 1 ->
+                    ChunkConfidence.LOW_CONFIDENCE
+                else -> ChunkConfidence.HIGH_CONFIDENCE
+            }
+
+            // 丰富的备选词列表：保留全部多字同音词 + 补充单字/首音节拆解候选项，杜绝只剩 1 个生僻词（如「洞箫」）的窘境
+            val candidateOptions = buildRichCandidateList(edge, options)
+
+            Chunk(
+                id = "nv_${edge.rawRange.first}_${edge.rawPinyin}_${idx}_$gen",
+                text = edge.word,
+                rawPinyin = edge.rawPinyin,
+                rawRange = edge.rawRange,
+                confidence = confidence,
+                isLocked = false,
+                candidates = candidateOptions,
+                decodeGeneration = gen
+            )
+        }
+    }
+
+    private fun buildRichCandidateList(edge: LatticeEdge, options: EngineOptions): List<CandidateOption> {
+        val seen = LinkedHashSet<String>()
+        val result = ArrayList<CandidateOption>(28)
+
+        fun addOpt(word: String, share: Int, recommended: Boolean = false) {
+            if (word.isNotEmpty() && seen.add(word) && result.size < 28) {
+                result.add(CandidateOption(text = word, share = share, isModelRecommended = recommended))
+            }
+        }
+
+        addOpt(edge.word, 95, recommended = true)
+        for (entry in edge.candidates) {
+            addOpt(entry.word, (82 - result.size * 3).coerceAtLeast(10))
+        }
+
+        // 若多字词候选仍较少，补充首尾单字组合与单字高频备选，保证二级选词绝不匮乏
+        if (result.size < 12 && edge.canonicalKey.contains(' ')) {
+            val syls = edge.canonicalKey.split(' ')
+            if (syls.size == 2) {
+                val c1 = store.lookupExact(syls[0]).take(5)
+                val c2 = store.lookupExact(syls[1]).take(5)
+                for (a in c1) {
+                    for (b in c2.take(3)) {
+                        addOpt(a.word + b.word, 25)
+                        if (result.size >= 18) break
+                    }
+                    if (result.size >= 18) break
+                }
+            }
+            for (single in store.lookupExact(syls.first()).take(8)) {
+                addOpt(single.word, 12)
+            }
+        }
+        return result
+    }
+
+    private fun extractSteps(end: BeamState): List<BeamState> {
+        val steps = ArrayList<BeamState>()
+        var cur: BeamState? = end
+        while (cur?.edge != null) {
+            steps.add(cur)
+            cur = cur.prevState
+        }
+        steps.reverse()
+        return steps
+    }
+
+    private fun decodeSingleForcedChunk(
+        rawPinyin: String,
+        rawRange: IntRange,
+        leftContextWord: String?,
+        options: EngineOptions,
+        gen: Long
+    ): Chunk {
+        val spaceKey = toSpaceSeparatedPinyin(rawPinyin, options.pinyinScheme)
+        val exact = if (spaceKey != null) lookupWithOptionalFuzzy(spaceKey, options.fuzzyPinyin) else emptyList()
+        if (exact.isNotEmpty()) {
+            val best = exact.maxByOrNull { it.logScore + store.bigramBoost(leftContextWord, it.word) } ?: exact.first()
+            val edge = LatticeEdge(
+                startNode = 0,
+                endNode = 1,
+                word = best.word,
+                score = best.logScore,
+                baseUnigramScore = best.logScore,
+                candidates = exact,
+                rawRange = rawRange,
+                rawPinyin = rawPinyin,
+                canonicalKey = spaceKey ?: rawPinyin
+            )
+            return Chunk(
+                id = "nv_f_${rawRange.first}_${rawPinyin}_$gen",
+                text = best.word,
+                rawPinyin = rawPinyin,
+                rawRange = rawRange,
+                confidence = ChunkConfidence.MODEL_REWRITTEN,
+                isLocked = false,
+                candidates = buildRichCandidateList(edge, options),
+                decodeGeneration = gen
+            )
+        }
+
+        val subChunks = decodeSegment(
+            rawPinyin,
+            rawRange.first,
+            leftContextWord,
+            leftContextWord.orEmpty(),
+            options,
+            gen,
+            allowNeuralRerank = false
+        )
+        val mergedText = subChunks.joinToString("") { it.text }.ifEmpty { rawPinyin }
+        val mergedCands = buildList {
+            add(CandidateOption(mergedText, 90, true))
+            subChunks.firstOrNull()?.candidates?.take(8)?.forEach {
+                if (it.text != mergedText) add(it)
+            }
+        }
+        return Chunk(
+            id = "nv_fm_${rawRange.first}_${rawPinyin}_$gen",
+            text = mergedText,
+            rawPinyin = rawPinyin,
+            rawRange = rawRange,
+            confidence = ChunkConfidence.MODEL_REWRITTEN,
+            isLocked = false,
+            candidates = mergedCands,
+            decodeGeneration = gen
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 辅助函数
+    // -------------------------------------------------------------------------
+
+    private fun lookupWithOptionalFuzzy(pyKey: String, fuzzy: Boolean): List<LexiconEntry> {
+        val direct = store.lookupExact(pyKey)
+        if (!fuzzy) return direct
+
+        val merged = LinkedHashMap<String, LexiconEntry>()
+        for (e in direct) merged[e.word] = e
+
+        val parts = pyKey.split(' ')
+        if (parts.size <= 2) {
+            for (variantKey in expandFuzzyKeys(parts)) {
+                if (variantKey == pyKey) continue
+                for (e in store.lookupExact(variantKey)) {
+                    val penalized = e.copy(logScore = e.logScore - 18)
+                    val cur = merged[e.word]
+                    if (cur == null || penalized.logScore > cur.logScore) {
+                        merged[e.word] = penalized
+                    }
+                }
+            }
+        }
+        return merged.values.sortedByDescending { it.logScore }
+    }
+
+    private fun expandFuzzyKeys(parts: List<String>): List<String> {
+        val perSylVariants = parts.map { syl ->
+            val v = LinkedHashSet<String>()
+            v.add(syl)
+            val pairs = listOf("zh" to "z", "ch" to "c", "sh" to "s", "ang" to "an", "eng" to "en", "ing" to "in")
+            for ((a, b) in pairs) {
+                if (syl.startsWith(a)) v.add(b + syl.removePrefix(a))
+                if (syl.startsWith(b) && !syl.startsWith(a)) v.add(a + syl.removePrefix(b))
+                if (syl.endsWith(a)) v.add(syl.removeSuffix(a) + b)
+                if (syl.endsWith(b) && !syl.endsWith(a)) v.add(syl.removeSuffix(b) + a)
+            }
+            if (syl.startsWith("n")) v.add("l" + syl.substring(1))
+            if (syl.startsWith("l")) v.add("n" + syl.substring(1))
+            v.toList()
+        }
+        if (perSylVariants.size == 1) return perSylVariants[0]
+        val out = ArrayList<String>(8)
+        for (a in perSylVariants[0].take(3)) {
+            for (b in perSylVariants[1].take(3)) {
+                out.add("$a $b")
+            }
+        }
+        return out
+    }
+
+    private fun lookupPrefixSyllableHint(segment: String, pos: Int): List<LexiconEntry>? {
+        val ch = segment[pos]
+        if (ch !in 'a'..'z') return null
+        val common = when (ch) {
+            'w' -> "wo"; 'n' -> "ni"; 't' -> "ta"; 'd' -> "de"; 's' -> "shi"
+            'z' -> "zhe"; 'b' -> "bu"; 'y' -> "yi"; 'l' -> "le"; 'j' -> "jiu"
+            'h' -> "he"; 'g' -> "ge"; 'k' -> "ke"; 'm' -> "mei"; 'q' -> "qu"
+            'x' -> "xiang"; 'r' -> "ren"; 'c' -> "cong"; 'f' -> "fa"; 'p' -> "ping"
+            else -> ch.toString()
+        }
+        return store.lookupExact(common).take(4).ifEmpty { null }
+    }
+
+    private fun buildSyllableKeyCombinations(nodes: List<SyllableNode>): List<String> {
+        var acc = listOf("")
+        for (node in nodes) {
+            val next = ArrayList<String>(acc.size * node.canonicalSyllables.size)
+            for (prefix in acc) {
+                for (syl in node.canonicalSyllables.take(2)) {
+                    next.add(if (prefix.isEmpty()) syl else "$prefix $syl")
+                }
+            }
+            acc = next
+            if (acc.size > 6) acc = acc.take(6)
+        }
+        return acc
+    }
+
+    private fun addToBeam(beam: MutableList<BeamState>, candidate: BeamState, maxWidth: Int) {
+        // 保留不同前驱句子多样性，仅当末词与整句都相同时去重
+        val existingIdx = beam.indexOfFirst { it.lastWord == candidate.lastWord && it.prevState?.lastWord == candidate.prevState?.lastWord }
+        if (existingIdx >= 0) {
+            if (candidate.score > beam[existingIdx].score) {
+                beam[existingIdx] = candidate
+            }
+            return
+        }
+        if (beam.size < maxWidth) {
+            beam.add(candidate)
+        } else {
+            var minIdx = 0
+            for (k in 1 until beam.size) {
+                if (beam[k].score < beam[minIdx].score) minIdx = k
+            }
+            if (candidate.score > beam[minIdx].score) {
+                beam[minIdx] = candidate
+            }
+        }
+    }
+
+    private fun inferCanonicalPinyin(raw: String): String? {
+        val syls = splitQuanpinRaw(raw)
+        return if (syls.isNotEmpty() && syls.all { store.isValidSyllable(it) }) syls.joinToString(" ") else null
+    }
+
+    private fun toSpaceSeparatedPinyin(raw: String, scheme: PinyinScheme): String? {
+        if (scheme.isShuangpin) {
+            val table = store.shuangpinTable(scheme) ?: return null
+            val tokens = table.decodeStream(raw)
+            if (tokens.isEmpty() || tokens.any { !it.isComplete || it.syllables.isEmpty() }) return null
+            return tokens.joinToString(" ") { it.syllables.first() }
+        }
+        val syls = splitQuanpinRaw(raw)
+        return if (syls.isEmpty()) null else syls.joinToString(" ")
+    }
+
+    private fun splitRawAtLastSyllable(raw: String, scheme: PinyinScheme): Pair<String, String>? {
+        if (scheme.isShuangpin) {
+            if (raw.length < 4) return null
+            val cut = if (raw.length % 2 == 0) raw.length - 2 else raw.length - 1
+            if (cut <= 0 || cut >= raw.length) return null
+            return raw.substring(0, cut) to raw.substring(cut)
+        }
+        val syls = splitQuanpinRaw(raw)
+        if (syls.size < 2) return null
+        val left = syls.dropLast(1).joinToString("")
+        val right = syls.last()
+        return left to right
+    }
+
+    private fun splitQuanpinRaw(raw: String): List<String> {
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i < raw.length) {
+            var matched: String? = null
+            for (len in minOf(6, raw.length - i) downTo 1) {
+                val sub = raw.substring(i, i + len)
+                if (store.isValidSyllable(sub)) {
+                    matched = sub
+                    break
+                }
+            }
+            if (matched != null) {
+                out.add(matched)
+                i += matched.length
+            } else {
+                out.add(raw.substring(i, i + 1))
+                i += 1
+            }
+        }
+        return out
+    }
+
+    private fun attachBoundaryFlags(chunks: List<Chunk>, scheme: PinyinScheme): List<Chunk> {
+        return chunks.mapIndexed { idx, chunk ->
+            val canMergeLeft = idx > 0 && !chunks[idx - 1].isLocked
+            val canSplitRight = splitRawAtLastSyllable(chunk.rawPinyin, scheme) != null
+            chunk.copy(canMergeLeft = canMergeLeft, canSplitRight = canSplitRight)
+        }
+    }
+
+    private fun recomputeRanges(chunks: List<Chunk>): List<Chunk> {
+        var offset = 0
+        return chunks.map { c ->
+            val r = offset until (offset + c.rawPinyin.length)
+            offset += c.rawPinyin.length
+            c.copy(rawRange = r)
+        }
+    }
+
+    private fun extractLastWordFromContext(contextBefore: String): String? {
+        val trimmed = contextBefore.trimEnd()
+        if (trimmed.isEmpty()) return null
+        return trimmed.takeLast(minOf(2, trimmed.length))
+    }
+}
