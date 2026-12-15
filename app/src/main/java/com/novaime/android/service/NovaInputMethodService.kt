@@ -14,7 +14,6 @@ import android.text.Spanned
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputMethodManager
 import android.view.inputmethod.InputMethodSubtype
 import android.widget.FrameLayout
@@ -50,6 +49,7 @@ import com.novaime.android.settings.ThemeMode
 import com.novaime.android.state.ClipboardHistoryStore
 import com.novaime.android.state.ImeHostPort
 import com.novaime.android.state.InlinePreeditRenderer
+import com.novaime.android.state.InlinePreeditSyncTracker
 import com.novaime.android.state.InlineSpanPalette
 import com.novaime.android.state.NovaImeStateMachine
 import com.novaime.android.ui.keyboard.NovaKeyboardSurface
@@ -92,9 +92,7 @@ class NovaInputMethodService : InputMethodService() {
     private var rootContainerView: View? = null
     private val floatingCardWindowRect = Rect()
 
-    private var expectedComposingText: String = ""
-    private var lastSyncedAtMs: Long = 0L
-    private var pendingInternalUpdates: Int = 0
+    private val preeditTracker = InlinePreeditSyncTracker()
     private var currentImeActionRaw: Int = EditorInfo.IME_ACTION_UNSPECIFIED
     private var currentInputTypeRaw: Int = InputType.TYPE_NULL
 
@@ -107,17 +105,31 @@ class NovaInputMethodService : InputMethodService() {
                 lowConfidenceLineArgb = 0xFFD96B27.toInt(),
                 lockedTintArgb = 0x162E6B5E
             )
+            val useSpans = enableSpans && !preeditTracker.hostStrippedSpans
             val text = InlinePreeditRenderer.buildComposingSpannable(
                 chunks = chunks,
                 palette = palette,
-                enableSpans = enableSpans
+                enableSpans = useSpans
             )
-            expectedComposingText = text.toString()
-            lastSyncedAtMs = System.currentTimeMillis()
-            pendingInternalUpdates++
-            val accepted = ic.setComposingText(text, 1)
+            val plainText = text.toString()
+            if (plainText.isEmpty()) {
+                clearComposing()
+                return
+            }
+            preeditTracker.onComposingSent(plainText, System.currentTimeMillis())
+            ic.beginBatchEdit()
+            val accepted = try {
+                var ok = ic.setComposingText(text, 1)
+                if (!ok && text is Spanned) {
+                    preeditTracker.markHostStrippedSpans()
+                    ok = ic.setComposingText(plainText, 1)
+                }
+                ok
+            } finally {
+                runCatching { ic.endBatchEdit() }
+            }
             if (!accepted) {
-                pendingInternalUpdates = (pendingInternalUpdates - 1).coerceAtLeast(0)
+                preeditTracker.onComposingRejected()
                 stateMachine.onInlineDegraded(
                     reason = "宿主拒绝 setComposingText，已退化为 44dp 顶栏独立模式",
                     hostAlreadyCommittedText = false
@@ -127,21 +139,28 @@ class NovaInputMethodService : InputMethodService() {
 
         override fun clearComposing() {
             val ic = currentInputConnection ?: return
-            if (expectedComposingText.isNotEmpty()) {
-                expectedComposingText = ""
-                lastSyncedAtMs = System.currentTimeMillis()
-                pendingInternalUpdates++
-                ic.setComposingText("", 1)
+            val hadExpected = preeditTracker.expectedComposingText.isNotEmpty()
+            preeditTracker.onClearOrCommitSent(hadExpected, System.currentTimeMillis())
+            ic.beginBatchEdit()
+            try {
+                if (hadExpected) {
+                    ic.setComposingText("", 1)
+                }
+                ic.finishComposingText()
+            } finally {
+                runCatching { ic.endBatchEdit() }
             }
-            ic.finishComposingText()
         }
 
         override fun commitText(text: String) {
             val ic = currentInputConnection ?: return
-            expectedComposingText = ""
-            lastSyncedAtMs = System.currentTimeMillis()
-            pendingInternalUpdates++
-            ic.commitText(text, 1)
+            preeditTracker.onClearOrCommitSent(hadExpected = true, System.currentTimeMillis())
+            ic.beginBatchEdit()
+            try {
+                ic.commitText(text, 1)
+            } finally {
+                runCatching { ic.endBatchEdit() }
+            }
         }
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) {
@@ -457,8 +476,7 @@ class NovaInputMethodService : InputMethodService() {
 
         currentImeActionRaw = info?.imeOptions ?: EditorInfo.IME_ACTION_UNSPECIFIED
         currentInputTypeRaw = info?.inputType ?: InputType.TYPE_NULL
-        expectedComposingText = ""
-        pendingInternalUpdates = 0
+        preeditTracker.reset()
 
         val mappedAction = mapEditorAction(info)
         val routing = resolveInputFieldRouting(
@@ -487,12 +505,16 @@ class NovaInputMethodService : InputMethodService() {
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         // 隐藏键盘或离开输入框前显式结束宿主 composing 区间，防止残留悬空下划线/脏预编辑文本
-        if (expectedComposingText.isNotEmpty() || stateMachine.uiState.value.hasComposingContent) {
+        if (preeditTracker.expectedComposingText.isNotEmpty() || stateMachine.uiState.value.hasComposingContent) {
             runCatching { currentInputConnection?.finishComposingText() }
         }
-        expectedComposingText = ""
-        pendingInternalUpdates = 0
+        preeditTracker.reset()
         stateMachine.onResetBuffer(clearHostComposing = false)
+    }
+
+    override fun onFinishInput() {
+        super.onFinishInput()
+        preeditTracker.reset()
     }
 
     private fun currentSubtypeLocale(): String {
@@ -519,51 +541,32 @@ class NovaInputMethodService : InputMethodService() {
 
         val state = stateMachine.uiState.value
         val settings = settingsRepo.settings.value
-        if (!state.hasComposingContent || !settings.inlinePreeditEnabled || state.inlineDegraded) {
-            pendingInternalUpdates = 0
-            return
-        }
+        val decision = preeditTracker.onSelectionUpdated(
+            newSelStart = newSelStart,
+            newSelEnd = newSelEnd,
+            candidatesStart = candidatesStart,
+            candidatesEnd = candidatesEnd,
+            hasComposingContent = state.hasComposingContent,
+            inlinePreeditEnabled = settings.inlinePreeditEnabled,
+            inlineDegraded = state.inlineDegraded,
+            nowMs = System.currentTimeMillis(),
+            checkHostAlreadyCommitted = { expected -> checkIfHostAlreadyCommitted(expected) }
+        )
 
-        val isRecentInternalEcho = pendingInternalUpdates > 0 &&
-            (System.currentTimeMillis() - lastSyncedAtMs) < 180L
-
-        if (isRecentInternalEcho) {
-            pendingInternalUpdates--
-            if (candidatesStart < 0 || candidatesEnd <= candidatesStart) {
+        when (decision) {
+            InlinePreeditSyncTracker.SelectionDecision.Ignore -> Unit
+            is InlinePreeditSyncTracker.SelectionDecision.TapChunk -> {
+                stateMachine.onInlineCursorTapped(decision.relativeOffset)
+            }
+            InlinePreeditSyncTracker.SelectionDecision.ResetBuffer -> {
+                stateMachine.onResetBuffer(clearHostComposing = true)
+            }
+            InlinePreeditSyncTracker.SelectionDecision.DegradeHostCommitted -> {
                 stateMachine.onInlineDegraded(
-                    reason = "宿主未返回有效 composing 区间，已降级为 44dp 顶栏模式",
-                    hostAlreadyCommittedText = false
-                )
-            } else if (settings.inlineConfidenceSpans && detectSpanStrippedByHost()) {
-                stateMachine.onInlineDegraded(
-                    reason = "检测到宿主剥离了内联 Span，已静默退化为 44dp 顶栏模式",
-                    hostAlreadyCommittedText = false
+                    reason = "宿主在点击正文时强行提交了预编辑文本，已清理缓冲区防重复",
+                    hostAlreadyCommittedText = true
                 )
             }
-            return
-        }
-
-        if (candidatesStart < 0 || candidatesEnd <= candidatesStart) {
-            val committedAlready = checkIfHostAlreadyCommitted(expectedComposingText)
-            expectedComposingText = ""
-            stateMachine.onInlineDegraded(
-                reason = if (committedAlready) {
-                    "宿主在点击正文时强行提交了预编辑文本，已清理缓冲区防重复"
-                } else {
-                    "宿主丢失了 composing 区间，已无缝切换至 44dp 顶栏独立校对"
-                },
-                hostAlreadyCommittedText = committedAlready
-            )
-            return
-        }
-
-        if (newSelStart == newSelEnd && newSelStart in candidatesStart..candidatesEnd) {
-            val relativeOffset = newSelStart - candidatesStart
-            if (relativeOffset < (candidatesEnd - candidatesStart)) {
-                stateMachine.onInlineCursorTapped(relativeOffset)
-            }
-        } else if (newSelStart < candidatesStart || newSelStart > candidatesEnd) {
-            stateMachine.onResetBuffer(clearHostComposing = true)
         }
     }
 
@@ -573,20 +576,6 @@ class NovaInputMethodService : InputMethodService() {
         serviceScope.cancel()
         imeLifecycleOwner.onDestroy()
         super.onDestroy()
-    }
-
-    private fun detectSpanStrippedByHost(): Boolean {
-        val ic = currentInputConnection ?: return false
-        val extracted = runCatching {
-            ic.getExtractedText(ExtractedTextRequest().apply { flags = 0 }, 0)
-        }.getOrNull() ?: return false
-        val text = extracted.text ?: return false
-        if (expectedComposingText.isEmpty() || !text.toString().contains(expectedComposingText)) {
-            return false
-        }
-        if (text !is Spanned) return true
-        val spans = text.getSpans(0, text.length, Any::class.java)
-        return spans.isNullOrEmpty()
     }
 
     private fun checkIfHostAlreadyCommitted(expected: String): Boolean {

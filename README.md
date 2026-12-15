@@ -26,7 +26,7 @@
 
 ## 直接安装使用
 
-前往本仓库的 [Releases](../../releases) 页面下载最新的 `nova-ime-v0.6.0-arm64.apk`（适用于所有 64 位 ARM Android 8.0+ 手机，已内置基础 GPT-2 模型，原生库全面支持 Android 15/16 **16 KB 内存页对齐**，并在运行时自动区分 ARMv8.2+ dotprod/fp16 与 ARMv8.0 基线库）。
+前往本仓库的 [Releases](../../releases) 页面下载最新的 `nova-ime-v0.7.1-arm64.apk`（适用于所有 64 位 ARM Android 8.0+ 手机，已内置基础 GPT-2 模型，原生库全面支持 Android 15/16 **16 KB 内存页对齐**，并在运行时自动区分 ARMv8.2+ dotprod/fp16 与 ARMv8.0 基线库）。
 
 ## 从源码构建
 
