@@ -149,7 +149,10 @@ fun SandboxScreen(
         mutableStateOf("当前方案：${settings.pinyinScheme.label} · 点击下方语料或直接用内嵌键盘试打")
     }
 
-    val clipboardStore = remember { ClipboardHistoryStore.getInstance(context).apply { startListening() } }
+    val clipboardStore = remember { ClipboardHistoryStore.getInstance(context) }
+    LaunchedEffect(settings.clipboardHistoryEnabled) {
+        clipboardStore.setHistoryEnabled(settings.clipboardHistoryEnabled)
+    }
     val embeddedEngine = remember { NovaSentenceEngine(lexiconStore, modelManager.neuralLm) }
     val embeddedHostPort = remember {
         object : ImeHostPort {

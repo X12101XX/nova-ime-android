@@ -124,7 +124,7 @@ class ShuangpinTable(
                 PinyinScheme.ZRM_SHUANGPIN -> ZRM_HINTS
                 PinyinScheme.XIAOHE_SHUANGPIN -> FLYPY_HINTS
                 PinyinScheme.MSPY_SHUANGPIN -> MSPY_HINTS
-                PinyinScheme.SOGOU_SHUANGPIN -> ZRM_HINTS
+                PinyinScheme.SOGOU_SHUANGPIN -> SOGOU_HINTS
                 PinyinScheme.FULL_PINYIN -> return null
             }
             return map[key.lowercaseChar()]
@@ -150,10 +150,19 @@ class ShuangpinTable(
 
         private val MSPY_HINTS = mapOf(
             'q' to "iu", 'w' to "ia", 'e' to "e", 'r' to "uan", 't' to "ue",
-            'y' to "uai", 'u' to "sh", 'i' to "ch", 'o' to "uo", 'p' to "un",
+            'y' to "uai/v", 'u' to "sh", 'i' to "ch", 'o' to "uo", 'p' to "un",
             'a' to "a", 's' to "ong", 'd' to "iang", 'f' to "en", 'g' to "eng",
-            'h' to "ang", 'j' to "an", 'k' to "ao", 'l' to "ai",
-            'z' to "ei", 'x' to "ie", 'c' to "iao", 'v' to "zh", 'b' to "ou",
+            'h' to "ang", 'j' to "an", 'k' to "ao", 'l' to "ai", ';' to "ing",
+            'z' to "ei", 'x' to "ie", 'c' to "iao", 'v' to "zh/ui", 'b' to "ou",
+            'n' to "in", 'm' to "ian"
+        )
+
+        private val SOGOU_HINTS = mapOf(
+            'q' to "iu", 'w' to "ia", 'e' to "e", 'r' to "uan", 't' to "ue",
+            'y' to "uai/v", 'u' to "sh", 'i' to "ch", 'o' to "uo", 'p' to "un",
+            'a' to "a", 's' to "ong", 'd' to "iang", 'f' to "en", 'g' to "eng",
+            'h' to "ang", 'j' to "an", 'k' to "ao", 'l' to "ai", ';' to "ing",
+            'z' to "ei", 'x' to "ie", 'c' to "iao", 'v' to "zh/ui", 'b' to "ou",
             'n' to "in", 'm' to "ian"
         )
     }

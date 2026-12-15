@@ -84,6 +84,11 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -209,27 +214,41 @@ fun NovaKeyboardSurface(
         0.dp
     }
 
-    val verticalPadding = if (isLandscape || useFloating) 4.dp else 6.dp
-    val rowSpacing = if (isLandscape || useFloating) 5.dp else 7.dp
+    // 数学上严格保证键区零溢出（覆盖竖屏 192dp、横屏 184dp、数字行开启以及 22dp 原始码条展开全部边界！）
+    val rawCodeBarHeightDp = if (uiState.hasComposingContent && uiState.chunks.isNotEmpty()) 22f else 0f
+    val topBarTotalDp = 44f + rawCodeBarHeightDp
+    val keysBoxHeightDp = (activeTotalHeightDp - topBarTotalDp).coerceAtLeast(116f)
     val hasNumberRow = settings.showNumberRow && uiState.keyboardPage == KeyboardPage.ALPHA
     val keyAreaRows = if (hasNumberRow) 5 else 4
 
-    // 键区高度按 44dp 基础顶栏计算（22dp 原始按键组合条出现时自然向上扩展，不挤压键帽高度）
-    val bodyAvailableDp = (activeTotalHeightDp - 44f - verticalPadding.value * 2 - rowSpacing.value * (keyAreaRows - 1))
-    val numberRowHeight: Dp = if (isLandscape || useFloating) 27.dp else 33.dp
-    val standardKeyHeight: Dp = if (hasNumberRow) {
-        ((bodyAvailableDp - numberRowHeight.value) / 4f).coerceAtLeast(31f).dp
+    val isTightHeight = keysBoxHeightDp < 168f || isLandscape || useFloating
+    val verticalPadding = if (isTightHeight) 3.dp else 6.dp
+    val rowSpacing = when {
+        keysBoxHeightDp < 145f -> 3.dp
+        isTightHeight -> 4.dp
+        else -> 7.dp
+    }
+
+    val bodyAvailableDp = (keysBoxHeightDp - verticalPadding.value * 2f - rowSpacing.value * (keyAreaRows - 1))
+        .coerceAtLeast(96f)
+    val numberRowHeight: Dp = if (hasNumberRow) {
+        (bodyAvailableDp * 0.175f).coerceIn(20f, if (isLandscape || useFloating) 27f else 32f).dp
     } else {
-        (bodyAvailableDp / 4f).coerceAtLeast(33f).dp
+        0.dp
+    }
+    val standardKeyHeight: Dp = if (hasNumberRow) {
+        ((bodyAvailableDp - numberRowHeight.value) / 4f).coerceAtLeast(20f).dp
+    } else {
+        (bodyAvailableDp / 4f).coerceAtLeast(22f).dp
     }
 
     val keyFontSize: TextUnit = remember(standardKeyHeight, settings.keyFontScale, useFloating) {
         val baseRatio = if (useFloating) 0.49f else 0.51f
-        val proportional = (standardKeyHeight.value * baseRatio).coerceIn(19f, 26f)
-        (proportional * settings.keyFontScale).coerceIn(17f, 29f).sp
+        val proportional = (standardKeyHeight.value * baseRatio).coerceIn(15f, 26f)
+        (proportional * settings.keyFontScale).coerceIn(14f, 29f).sp
     }
 
-    val keysBoxHeight = (activeTotalHeightDp - 44f).coerceAtLeast(144f).dp
+    val keysBoxHeight = keysBoxHeightDp.dp
     val previewController = remember { KeyPreviewController() }
 
     // 稳定回调引用（避免每次 uiState.chunks 更新都导致 26 个字母键重组！）
@@ -365,7 +384,9 @@ fun NovaKeyboardSurface(
                         onPerformHaptic(true)
                         when (action) {
                             ToolbarAction.CLIPBOARD -> {
-                                clipboardStore?.captureCurrentSystemClip()
+                                if (settings.clipboardHistoryEnabled) {
+                                    clipboardStore?.captureCurrentSystemClip(enabled = true)
+                                }
                                 val next = if (uiState.keyboardPage == KeyboardPage.CLIPBOARD) KeyboardPage.ALPHA else KeyboardPage.CLIPBOARD
                                 stateMachine.setKeyboardPage(next)
                             }
@@ -1665,10 +1686,12 @@ private fun AlphaKeyboardRows(
         }
     }
 
+    // 微软双拼 / 搜狗双拼在中文模式下第 2 行右侧自动展示专属 `;` (ing) 键，与第 1 行 10 键对齐！
+    val showSemicolonKey = inputMode == InputMode.CHINESE && pinyinScheme.usesSemicolonKey
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = if (showSemicolonKey) 0.dp else 16.dp),
         horizontalArrangement = Arrangement.spacedBy(keyGap)
     ) {
         KeyboardLayouts.qwertyRow2.forEach { key ->
@@ -1687,6 +1710,24 @@ private fun AlphaKeyboardRows(
                 longPressDelayMs = longPressDelayMs,
                 onTap = { onLetter(key.output.first()) },
                 onLongPress = key.longPressSymbol?.let { sym -> { onSymbol(sym) } },
+                onLongPressHaptic = onLongPressHaptic,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        if (showSemicolonKey) {
+            val spHint = if (showSpHints) ShuangpinTable.keycapHint(pinyinScheme, ';') else "ing"
+            LetterKeyCap(
+                label = ";",
+                subHint = if (showLongPressHints) "：" else null,
+                longPressPreviewSymbol = "：",
+                bottomHint = spHint,
+                height = keyHeight,
+                fontSize = keyFontSize,
+                showBorders = showKeyBorders,
+                showPreview = keyPreviewPopup,
+                longPressDelayMs = longPressDelayMs,
+                onTap = { onLetter(';') },
+                onLongPress = { onSymbol("：") },
                 onLongPressHaptic = onLongPressHaptic,
                 modifier = Modifier.weight(1f)
             )
@@ -2113,6 +2154,14 @@ private fun LetterKeyCap(
             }
             .clip(shape)
             .background(bgColor)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = if (bottomHint != null) "$label ($bottomHint)" else label
+                onClick(label = "输入 $label") {
+                    onTap()
+                    true
+                }
+            }
             .pointerInput(label, longPressPreviewSymbol, showPreview, showPreviewOnLongPress, longPressDelayMs, onTap, onLongPress) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -2264,6 +2313,13 @@ private fun FunctionKeyCap(
             }
             .clip(shape)
             .background(bgColor)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                onClick {
+                    onClick()
+                    true
+                }
+            }
             .pointerInput(onClick) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -2319,6 +2375,14 @@ private fun BackspaceKeyCap(
             }
             .clip(CircleShape)
             .background(bgColor)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = "退格删除"
+                onClick(label = "退格") {
+                    onBackspace()
+                    true
+                }
+            }
             .pointerInput(enableSwipeDelete, onBackspace, onSwipeDeleteChunk) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -2404,6 +2468,14 @@ private fun SpacebarKeyCap(
             }
             .clip(CircleShape)
             .background(bgColor)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = "空格：$label"
+                onClick(label = label) {
+                    onTap()
+                    true
+                }
+            }
             .pointerInput(enableSwipeCursor, onTap, onSwipeSteps) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)

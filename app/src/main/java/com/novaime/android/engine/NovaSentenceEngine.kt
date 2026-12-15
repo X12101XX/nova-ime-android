@@ -23,7 +23,7 @@ class NovaSentenceEngine(
 
     override val engineName: String
         get() = when {
-            neuralReranker?.isReady == true -> "${neuralReranker.activeModelName} + 142k 词库"
+            neuralReranker?.isReady == true -> "${neuralReranker.activeModelName} + ${store.entryCount / 1000}k 词库"
             store.isLoaded -> "Nova Viterbi (${store.entryCount / 1000}k 词库 · 神经网络预热中)"
             else -> "Nova 引擎初始化中…"
         }
@@ -63,88 +63,123 @@ class NovaSentenceEngine(
         val bigramApplied: Int = 0
     )
 
+    private fun sanitizeRawInput(raw: String, scheme: PinyinScheme): String {
+        val allowSemi = scheme.usesSemicolonKey
+        return raw.lowercase().filter { ch ->
+            ch in 'a'..'z' || ch == '\'' || (allowSemi && ch == ';')
+        }
+    }
+
+    private data class AnchoredChunk(
+        val prevIndex: Int,
+        val start: Int,
+        val end: Int,
+        val chunk: Chunk
+    )
+
+    /**
+     * 扫描 `previousChunks` 中所有仍然与 `clean` 原始编码完全对齐的手动锁定词块（支持任意位置，不再只限句首！）。
+     */
+    private fun collectValidLockedAnchors(clean: String, previousChunks: List<Chunk>): List<AnchoredChunk> {
+        val anchors = mutableListOf<AnchoredChunk>()
+        var offset = 0
+        for ((idx, chunk) in previousChunks.withIndex()) {
+            val len = chunk.rawPinyin.length
+            val end = offset + len
+            if (len > 0 && end <= clean.length && clean.substring(offset, end) == chunk.rawPinyin) {
+                if (chunk.isLocked) {
+                    anchors.add(AnchoredChunk(idx, offset, end, chunk.copy(rawRange = offset until end)))
+                }
+            } else {
+                // 原始码在此处已经分叉（如用户退格删改了此位置之前），后续旧词块偏移失效
+                break
+            }
+            offset = end
+        }
+        return anchors
+    }
+
     override fun decodeSentence(
         rawInput: String,
         previousChunks: List<Chunk>,
         options: EngineOptions
     ): DecodeResult {
-        val clean = rawInput.lowercase().filter { it in 'a'..'z' || it == '\'' }
+        val clean = sanitizeRawInput(rawInput, options.pinyinScheme)
         if (clean.isEmpty()) {
             return DecodeResult("", emptyList(), null)
         }
         store.ensureLoaded()
         val gen = genCounter.incrementAndGet()
 
-        val keptPrefix = mutableListOf<Chunk>()
-        var preservedEndOffset = 0
+        val lockedAnchors = collectValidLockedAnchors(clean, previousChunks)
+        val combined = mutableListOf<Chunk>()
+        var cursor = 0
+        var prevStartIdx = 0
 
-        // 1. 优先保留所有前置手动锁定词块（isLocked）
-        var prefixIdx = 0
-        while (prefixIdx < previousChunks.size) {
-            val chunk = previousChunks[prefixIdx]
-            if (!chunk.isLocked) break
-            val expectedLen = chunk.rawPinyin.length
-            if (clean.length >= preservedEndOffset + expectedLen &&
-                clean.substring(preservedEndOffset, preservedEndOffset + expectedLen) == chunk.rawPinyin
-            ) {
-                keptPrefix.add(chunk.copy(rawRange = preservedEndOffset until (preservedEndOffset + expectedLen)))
-                preservedEndOffset += expectedLen
-                prefixIdx++
-            } else {
-                break
+        fun decodeUnlockedGap(gapStart: Int, gapEnd: Int, gapPrevChunks: List<Chunk>, isTrailingGap: Boolean) {
+            if (gapStart >= gapEnd) return
+            var pos = gapStart
+
+            // 神经网络前缀稳定器：在当前未锁定间隙内保留已由 Stage-2 优化过的稳定词块，
+            // 仅对尾部新增/可延长的音节运行 Stage-1 极速续写，杜绝句意来回闪回。
+            for ((idx, prevChunk) in gapPrevChunks.withIndex()) {
+                if (!prevChunk.isNeuralRefined) break
+                val len = prevChunk.rawPinyin.length
+                val chunkEnd = pos + len
+                if (len <= 0 || chunkEnd > gapEnd) break
+                if (clean.substring(pos, chunkEnd) != prevChunk.rawPinyin) break
+
+                val isLastInGap = idx == gapPrevChunks.lastIndex
+                val canPreserve = if (!isLastInGap || chunkEnd == gapEnd) {
+                    true
+                } else if (!isTrailingGap) {
+                    true
+                } else {
+                    !canCharExtendLastSyllable(prevChunk.rawPinyin, clean[chunkEnd], options.pinyinScheme)
+                }
+                if (!canPreserve) break
+
+                combined.add(prevChunk.copy(rawRange = pos until chunkEnd))
+                pos = chunkEnd
+            }
+
+            if (pos < gapEnd) {
+                val tailSeg = clean.substring(pos, gapEnd)
+                val prefixText = combined.joinToString("") { it.text }
+                val fullCtx = (options.contextBeforeCursor + prefixText).takeLast(24)
+                val leftWord = combined.lastOrNull()?.text ?: extractLastWordFromContext(options.contextBeforeCursor)
+                combined.addAll(
+                    decodeSegment(
+                        segment = tailSeg,
+                        baseOffset = pos,
+                        leftContextWord = leftWord,
+                        fullContextBefore = fullCtx,
+                        options = options,
+                        gen = gen,
+                        allowNeuralRerank = false
+                    )
+                )
             }
         }
 
-        // 2. 神经网络前缀稳定器（Prefix Stabilizer）：
-        // 连续向后打字或退格时，保留前面已经过 Stage-2 神经模型优化过的词块，
-        // 只对末尾新输入的音节运行 Stage-1 极速续写，彻底杜绝「每敲一字前文闪回粗糙 Stage-1 句意」的来回波动！
-        while (prefixIdx < previousChunks.size) {
-            val chunk = previousChunks[prefixIdx]
-            if (!chunk.isNeuralRefined) break
-            val expectedLen = chunk.rawPinyin.length
-            val chunkEnd = preservedEndOffset + expectedLen
-            if (expectedLen <= 0 || clean.length < chunkEnd) break
-            if (clean.substring(preservedEndOffset, chunkEnd) != chunk.rawPinyin) break
-
-            val isLastPrevChunk = prefixIdx == previousChunks.lastIndex
-            val canPreserveSafely = if (!isLastPrevChunk) {
-                // 非末尾词块：只要原始码前缀完全匹配即可安全稳固保留
-                true
-            } else if (clean.length == chunkEnd) {
-                // 与原串完全一致
-                true
-            } else {
-                // 末尾词块后面新增了字符：若新字符不可能并入该词块最后一个音节（如双拼偶数位已完整、或全拼无法组成合法音节前缀），照样稳固保留！
-                !canCharExtendLastSyllable(chunk.rawPinyin, clean[chunkEnd], options.pinyinScheme)
-            }
-            if (!canPreserveSafely) break
-
-            keptPrefix.add(chunk.copy(rawRange = preservedEndOffset until chunkEnd))
-            preservedEndOffset = chunkEnd
-            prefixIdx++
+        for (anchor in lockedAnchors) {
+            val gapPrev = if (prevStartIdx < anchor.prevIndex) {
+                previousChunks.subList(prevStartIdx, anchor.prevIndex)
+            } else emptyList()
+            decodeUnlockedGap(cursor, anchor.start, gapPrev, isTrailingGap = false)
+            // 绝对保留用户手动锁定的词块，永不被后续输入撤销！
+            combined.add(anchor.chunk)
+            cursor = anchor.end
+            prevStartIdx = anchor.prevIndex + 1
         }
 
-        val tailRaw = clean.substring(preservedEndOffset)
-        val prefixText = keptPrefix.joinToString("") { it.text }
-        val fullContextBefore = (options.contextBeforeCursor + prefixText).takeLast(24)
-        val leftContextWord = keptPrefix.lastOrNull()?.text ?: extractLastWordFromContext(options.contextBeforeCursor)
+        val tailPrev = if (prevStartIdx < previousChunks.size) {
+            previousChunks.subList(prevStartIdx, previousChunks.size)
+        } else emptyList()
+        decodeUnlockedGap(cursor, clean.length, tailPrev, isTrailingGap = true)
 
-        val decodedTail = if (tailRaw.isEmpty()) {
-            emptyList()
-        } else {
-            decodeSegment(
-                segment = tailRaw,
-                baseOffset = preservedEndOffset,
-                leftContextWord = leftContextWord,
-                fullContextBefore = fullContextBefore,
-                options = options,
-                gen = gen,
-                allowNeuralRerank = false
-            )
-        }
-
-        val combined = attachBoundaryFlags(keptPrefix + decodedTail, options.pinyinScheme)
-        return DecodeResult(rawInput = clean, chunks = combined, redecodedFromIndex = null)
+        val finalized = attachBoundaryFlags(combined, options.pinyinScheme)
+        return DecodeResult(rawInput = clean, chunks = finalized, redecodedFromIndex = null)
     }
 
     /**
@@ -170,7 +205,7 @@ class NovaSentenceEngine(
      * Stage-2 后台异步神经网络精排（与电脑端 Nova 一致）：
      * 优先调用 `beamDecode()` 直接在 `gpt2.gguf` + `charmap.tsv` 上执行字符级增量前缀树 Beam Search
      * （绕过 Stage-1 分词错误，长句准确率与电脑端完全看齐，且复用 KV-Cache 单音节仅 ~4ms）；
-     * 若当前模型为混合/通用 BPE 模型则自动回退到 `scoreCandidates()` 整句重排。
+     * 若当前模型为混合/通用 BPE 模型则自动回退到 `scoreCandidates()` 整句重排（同样严格保护任意位置的手动锁定词块）。
      */
     override fun refineWithNeuralLm(
         rawInput: String,
@@ -179,62 +214,82 @@ class NovaSentenceEngine(
     ): DecodeResult? {
         val reranker = neuralReranker ?: return null
         if (!reranker.isReady) return null
-        val clean = rawInput.lowercase().filter { it in 'a'..'z' || it == '\'' }
+        val clean = sanitizeRawInput(rawInput, options.pinyinScheme)
         if (clean.length < 2 || currentChunks.isEmpty()) return null
         store.ensureLoaded()
 
-        // 1. 优先尝试电脑端同源的 GPT-2 字符级前缀树 Beam Search（完全消除长句分词退化！）
+        // 1. 优先尝试电脑端同源的 GPT-2 字符级前缀树 Beam Search（任意位置锁词均逐字钉死！）
         val beamDecoded = tryCharacterLevelNeuralBeam(clean, currentChunks, options, reranker)
         if (beamDecoded != null) {
             return beamDecoded
         }
 
-        // 2. 回退：仅用于通用/混合 BPE 模型（Qwen3 Large/Ultra）对 Stage-1 候选句整句打分重排。
-        // 先探针确认该路径真正能由神经网络打分，避免无效/半截音节触发 Stage-1 覆盖已精排前文！
-        val keptLocked = mutableListOf<Chunk>()
-        var lockedEndOffset = 0
-        for (chunk in currentChunks) {
-            if (!chunk.isLocked) break
-            val expectedLen = chunk.rawPinyin.length
-            if (clean.length >= lockedEndOffset + expectedLen &&
-                clean.substring(lockedEndOffset, lockedEndOffset + expectedLen) == chunk.rawPinyin
-            ) {
-                keptLocked.add(chunk)
-                lockedEndOffset += expectedLen
+        // 2. 回退：仅用于通用/混合 BPE 模型（Qwen3 Large/Ultra）对各未锁定区间执行神经重排，
+        // 严格保护任意位置的手动锁定词块，且仅当神经网络确实打分成功时才更新！
+        val lockedAnchors = collectValidLockedAnchors(clean, currentChunks)
+        val rebuilt = mutableListOf<Chunk>()
+        val gen = genCounter.incrementAndGet()
+        var cursor = 0
+        var prevStartIdx = 0
+        var anyScoredByNeural = false
+
+        fun refineGap(gapStart: Int, gapEnd: Int, fallbackPrevChunks: List<Chunk>) {
+            if (gapStart >= gapEnd) return
+            val seg = clean.substring(gapStart, gapEnd)
+            val prefixText = rebuilt.joinToString("") { it.text }
+            val fullCtx = (options.contextBeforeCursor + prefixText).takeLast(20)
+            val leftWord = rebuilt.lastOrNull()?.text ?: extractLastWordFromContext(options.contextBeforeCursor)
+            val (refinedGap, scored) = decodeSegmentWithNeuralFlag(
+                segment = seg,
+                baseOffset = gapStart,
+                leftContextWord = leftWord,
+                fullContextBefore = fullCtx,
+                options = options,
+                gen = gen,
+                allowNeuralRerank = true
+            )
+            if (scored) {
+                anyScoredByNeural = true
+                rebuilt.addAll(refinedGap.map { it.copy(isNeuralRefined = true) })
             } else {
-                break
+                // 该区间未获得神经打分：保留原词块不拿粗糙 Stage-1 覆盖
+                rebuilt.addAll(fallbackPrevChunks)
             }
         }
 
-        val tailRaw = clean.substring(lockedEndOffset)
-        if (tailRaw.isEmpty()) return null
-        val lockedText = keptLocked.joinToString("") { it.text }
-        val fullContextBefore = (options.contextBeforeCursor + lockedText).takeLast(20)
-        val leftContextWord = keptLocked.lastOrNull()?.text ?: extractLastWordFromContext(options.contextBeforeCursor)
+        for (anchor in lockedAnchors) {
+            val gapPrev = if (prevStartIdx < anchor.prevIndex) {
+                currentChunks.subList(prevStartIdx, anchor.prevIndex)
+            } else emptyList()
+            refineGap(cursor, anchor.start, gapPrev)
+            rebuilt.add(anchor.chunk)
+            cursor = anchor.end
+            prevStartIdx = anchor.prevIndex + 1
+        }
+        val tailPrev = if (prevStartIdx < currentChunks.size) {
+            currentChunks.subList(prevStartIdx, currentChunks.size)
+        } else emptyList()
+        refineGap(cursor, clean.length, tailPrev)
 
-        val gen = genCounter.incrementAndGet()
-        val (refinedTail, scoredByNeural) = decodeSegmentWithNeuralFlag(
-            segment = tailRaw,
-            baseOffset = lockedEndOffset,
-            leftContextWord = leftContextWord,
-            fullContextBefore = fullContextBefore,
-            options = options,
-            gen = gen,
-            allowNeuralRerank = true
-        )
-        // 若 scoreCandidates 未真正返回有效神经打分（例如半截音节导致字符级 Beam 暂跳过），绝不拿粗糙 Stage-1 覆盖现有精排结果！
-        if (!scoredByNeural) {
+        if (!anyScoredByNeural) {
             return null
         }
-        val markedTail = refinedTail.map { it.copy(isNeuralRefined = true) }
-        val combined = attachBoundaryFlags(keptLocked + markedTail, options.pinyinScheme)
+
+        val combined = attachBoundaryFlags(rebuilt, options.pinyinScheme)
         val oldSentence = currentChunks.joinToString("") { it.text }
         val newSentence = combined.joinToString("") { it.text }
         val anyUnmarked = currentChunks.any { !it.isLocked && !it.isNeuralRefined }
         if (newSentence == oldSentence && !anyUnmarked) {
             return null
         }
-        val firstDiffIdx = if (newSentence == oldSentence) null else keptLocked.size
+        val firstDiffIdx = if (newSentence == oldSentence) {
+            null
+        } else {
+            combined.indices.firstOrNull { idx ->
+                val old = currentChunks.getOrNull(idx)
+                old == null || old.text != combined[idx].text
+            } ?: 0
+        }
         return DecodeResult(
             rawInput = clean,
             chunks = combined,
@@ -695,7 +750,7 @@ class NovaSentenceEngine(
             return RawPinyinEditResult(rawInput, currentChunks, 0)
         }
         store.ensureLoaded()
-        val cleanPiece = newRawPinyin.lowercase().filter { it in 'a'..'z' }
+        val cleanPiece = sanitizeRawInput(newRawPinyin, options.pinyinScheme).filter { it != '\'' }
         val gen = genCounter.incrementAndGet()
 
         val prefixChunks = currentChunks.take(chunkIndex)
@@ -740,8 +795,13 @@ class NovaSentenceEngine(
 
     /**
      * 持久化词库自学习：整句上屏时，学习每个词块频率、相邻词对 Bigram，以及 2–4 字高频组合新词！
+     * 使用方案感知的 `toSpaceSeparatedPinyin`，确保全拼及自然码/小鹤/微软/搜狗四套双拼均可准确学习自造词组。
      */
-    override fun onCommitSentence(committedText: String, chunks: List<Chunk>) {
+    override fun onCommitSentence(
+        committedText: String,
+        chunks: List<Chunk>,
+        options: EngineOptions
+    ) {
         if (chunks.isEmpty()) return
         for (i in chunks.indices) {
             val c = chunks[i]
@@ -751,11 +811,11 @@ class NovaSentenceEngine(
             if (i > 0) {
                 val prev = chunks[i - 1]
                 store.recordUserBigram(prev.text, c.text, weight = 1)
-                // 当用户组合出 2~4 字新短语且含手动锁定词时，自动学入个人词库
+                // 当用户组合出 2~4 字新短语且含手动锁定词时，按当前全拼/双拼方案准确学入个人词库
                 val combinedWord = prev.text + c.text
                 if ((prev.isLocked || c.isLocked) && combinedWord.length in 2..4) {
-                    val py1 = inferCanonicalPinyin(prev.rawPinyin)
-                    val py2 = inferCanonicalPinyin(c.rawPinyin)
+                    val py1 = toSpaceSeparatedPinyin(prev.rawPinyin, options.pinyinScheme)
+                    val py2 = toSpaceSeparatedPinyin(c.rawPinyin, options.pinyinScheme)
                     if (py1 != null && py2 != null) {
                         store.recordUserPhrase("$py1 $py2", combinedWord, weight = 1)
                     }
@@ -871,7 +931,8 @@ class NovaSentenceEngine(
             return null
         }
 
-        val cacheKey = "$contextBefore\u0000${distinctSentences.joinToString("\u0001")}"
+        // 缓存键包含当前活跃模型标识，切换 Qwen3 Large / Ultra 等模型后严格隔离缓存不复用旧分数
+        val cacheKey = "${reranker.activeModelName}\u0000$contextBefore\u0000${distinctSentences.joinToString("\u0001")}"
         val lmScores = synchronized(neuralScoreCache) { neuralScoreCache[cacheKey] }
             ?: reranker.scoreCandidates(contextBefore, distinctSentences)?.also { fresh ->
                 synchronized(neuralScoreCache) { neuralScoreCache[cacheKey] = fresh }

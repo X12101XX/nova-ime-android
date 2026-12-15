@@ -6,7 +6,7 @@
 
 - **本地整句神经推理（离线即用）**
   - 内置基础模型 **Nova-1（GPT-2，111 MB）** + `charmap.tsv` 字符级前缀树增量 KV-Cache Beam Search，离线即可获得高精度中文整句输出；
-  - 支持在设置中按需下载官方 **Nova-1 Lite（63 MB）**、**Nova-1 Large（Qwen3，290 MB）**、**Nova-1 Ultra（Qwen3，880 MB）** `.novaplugin` 模型包并自动流式解压切换；
+  - 支持在设置中按需下载官方 **Nova-1 Lite（63 MB）**、**Nova-1 Large（Qwen3，290 MB）**、**Nova-1 Ultra（Qwen3，880 MB）** `.novaplugin` 模型包（支持存储/内存准入检查、单遍真流式解压与 SHA-256 校验）；
   - 搭配 191k 万象+Nova 词库、35k Bigram 与本地持久化词库自学习；
   - **神经网络前缀稳定器 + 抗抖动滞回**：连续打字或退格时牢牢稳定前文已精排词块，杜绝新打字时句子闪回未优化版本或两句意来回波动。
 - **44dp 单行「待输出区」与原地变形纠错**
@@ -23,7 +23,7 @@
 
 ## 直接安装使用
 
-前往本仓库的 [Releases](../../releases) 页面下载最新的 `nova-ime-v0.5.0-arm64.apk`（适用于绝大多数 64 位 ARM Android 手机，已内置基础 GPT-2 模型，无需联网即可使用）。
+前往本仓库的 [Releases](../../releases) 页面下载最新的 `nova-ime-v0.6.0-arm64.apk`（适用于所有 64 位 ARM Android 8.0+ 手机，已内置基础 GPT-2 模型，原生库全面支持 Android 15/16 **16 KB 内存页对齐**，并在运行时自动区分 ARMv8.2+ dotprod/fp16 与 ARMv8.0 基线库）。
 
 ## 从源码构建
 
@@ -34,6 +34,8 @@ chmod +x scripts/prepare_deps.sh
 ./scripts/prepare_deps.sh
 
 # 运行全量单元测试并构建 Release APK（arm64-v8a）
+# 可选通过 NOVA_KEYSTORE_PATH / NOVA_KEYSTORE_PASSWORD / NOVA_KEY_ALIAS / NOVA_KEY_PASSWORD
+# 或 ~/.nova-ime/signing.properties 注入正式发布签名密钥
 ./gradlew testDebugUnitTest assembleRelease
 ```
 

@@ -68,6 +68,8 @@ class NovaImeStateMachine(
     private val neuralScope = CoroutineScope(SupervisorJob() + neuralDispatcher)
     private var neuralRefineJob: Job? = null
     private var lastSpaceCommitTimeMs: Long = 0L
+    @Volatile
+    private var isPasswordFieldSession: Boolean = false
 
     private val _uiState = MutableStateFlow(
         ImeUiState(engineLabel = engine.engineName)
@@ -155,27 +157,72 @@ class NovaImeStateMachine(
     }
 
     /**
-     * 新编辑会话启动时调用（对应 `onStartInputView`）。
+     * 新编辑会话启动时调用（对应 `onStartInputView`）：
+     * 支持接入 IME Subtype（中/英切换）、`EditorInfo.inputType`（数字/电话/密码/邮箱自动路由）
+     * 以及英文句首自动大写（`autoCapitalizeEnglish`）。
      */
     fun onStartSession(
         imeAction: ImeActionType,
-        resetDegraded: Boolean = true
+        resetDegraded: Boolean = true,
+        inputModeOverride: InputMode? = null,
+        initialKeyboardPage: KeyboardPage = KeyboardPage.ALPHA,
+        isPasswordField: Boolean = false
     ) {
         cancelPendingNeuralRefine()
         engine.resetSession()
+        isPasswordFieldSession = isPasswordField
+        val settings = settingsProvider()
         _uiState.update { prev ->
+            val targetMode = inputModeOverride ?: prev.inputMode
+            val autoCap = targetMode == InputMode.ENGLISH &&
+                !isPasswordField &&
+                settings.autoCapitalizeEnglish &&
+                shouldAutoCapitalizeBeforeCursor()
             prev.copy(
                 rawInput = "",
                 chunks = emptyList(),
                 topBarMode = TopBarMode.Idle,
                 scrollDirective = ScrollDirective.AutoScrollToEnd(nextRev()),
                 refreshedFromIndex = null,
-                keyboardPage = KeyboardPage.ALPHA,
+                inputMode = targetMode,
+                shiftState = if (autoCap) ShiftState.ONCE else ShiftState.OFF,
+                keyboardPage = initialKeyboardPage,
                 imeAction = imeAction,
                 inlineDegraded = if (resetDegraded) false else prev.inlineDegraded,
                 degradedReason = if (resetDegraded) null else prev.degradedReason
             )
         }
+    }
+
+    /**
+     * 响应系统切换 IME Subtype（如 `zh_CN` <-> `en_US`）。
+     */
+    fun onSubtypeInputModeChanged(targetMode: InputMode) {
+        val state = _uiState.value
+        if (state.inputMode == targetMode) return
+        if (state.hasComposingContent) {
+            commitSentenceInternal(state.composedSentence, state.chunks)
+        }
+        val settings = settingsProvider()
+        val autoCap = targetMode == InputMode.ENGLISH &&
+            !isPasswordFieldSession &&
+            settings.autoCapitalizeEnglish &&
+            shouldAutoCapitalizeBeforeCursor()
+        _uiState.update {
+            it.copy(
+                inputMode = targetMode,
+                shiftState = if (autoCap) ShiftState.ONCE else ShiftState.OFF
+            )
+        }
+    }
+
+    private fun shouldAutoCapitalizeBeforeCursor(): Boolean {
+        val before = runCatching { hostPort.getTextBeforeCursor(8) }.getOrDefault("")
+        if (before.isEmpty()) return true
+        val trimmed = before.trimEnd(' ')
+        if (trimmed.isEmpty()) return true
+        val last = trimmed.last()
+        return last == '.' || last == '!' || last == '?' || last == '\n'
     }
 
     /**
@@ -202,9 +249,10 @@ class NovaImeStateMachine(
      * 供测试沙盒一键注入测试语料（模拟逐字连续输入后的完整待输出态）。
      */
     fun injectRawPinyinForDemo(pinyin: String) {
-        val clean = pinyin.lowercase().filter { it in 'a'..'z' }
-        if (clean.isEmpty()) return
         val opts = currentEngineOptions()
+        val allowSemi = opts.pinyinScheme.usesSemicolonKey
+        val clean = pinyin.lowercase().filter { it in 'a'..'z' || (allowSemi && it == ';') }
+        if (clean.isEmpty()) return
         val decoded = engine.decodeSentence(clean, emptyList(), opts)
         _uiState.update {
             it.copy(
@@ -282,11 +330,26 @@ class NovaImeStateMachine(
      */
     fun onSymbolInput(symbol: String) {
         val state = _uiState.value
+        val settings = settingsProvider()
         if (state.hasComposingContent) {
             val sentence = state.composedSentence
             commitSentenceInternal(sentence + symbol, state.chunks)
         } else {
-            hostPort.commitText(symbol)
+            val appendSpace = state.inputMode == InputMode.ENGLISH &&
+                !isPasswordFieldSession &&
+                settings.autoSpaceAfterEnglish &&
+                symbol in setOf(",", ".", "!", "?", ";", ":")
+            val out = if (appendSpace) "$symbol " else symbol
+            hostPort.commitText(out)
+            if (state.inputMode == InputMode.ENGLISH &&
+                !isPasswordFieldSession &&
+                settings.autoCapitalizeEnglish &&
+                symbol in setOf(".", "!", "?")
+            ) {
+                _uiState.update {
+                    if (it.shiftState == ShiftState.OFF) it.copy(shiftState = ShiftState.ONCE) else it
+                }
+            }
         }
     }
 
@@ -840,7 +903,9 @@ class NovaImeStateMachine(
         cancelPendingNeuralRefine()
         if (text.isNotEmpty()) {
             hostPort.commitText(text)
-            engine.onCommitSentence(text, chunks)
+            if (!isPasswordFieldSession) {
+                engine.onCommitSentence(text, chunks, currentEngineOptions())
+            }
         }
         engine.resetSession()
         _uiState.update {
@@ -856,7 +921,7 @@ class NovaImeStateMachine(
 
     private fun syncComposingToHost(state: ImeUiState) {
         val settings = settingsProvider()
-        if (!settings.inlinePreeditEnabled || state.inlineDegraded) {
+        if (isPasswordFieldSession || !settings.inlinePreeditEnabled || state.inlineDegraded) {
             return
         }
         if (state.chunks.isEmpty()) {

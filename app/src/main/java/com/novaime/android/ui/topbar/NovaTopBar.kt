@@ -75,6 +75,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -581,6 +586,14 @@ private fun StagingChunkItem(
                     Modifier
                 }
             )
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = "词块 ${chunk.text}"
+                onClick(label = "选择 ${chunk.text} 的备选词") {
+                    onClick()
+                    true
+                }
+            }
             .pointerInput(onClick) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -954,17 +967,25 @@ private fun InstantPressPill(
             .background(if (pressed && enabled) pressedColor else normalColor)
             .then(
                 if (enabled) {
-                    Modifier.pointerInput(onClick) {
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            pressed = true
-                            val up = waitForUpOrCancellation()
-                            pressed = false
-                            if (up != null) {
+                    Modifier
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Button
+                            onClick {
                                 onClick()
+                                true
                             }
                         }
-                    }
+                        .pointerInput(onClick) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                pressed = true
+                                val up = waitForUpOrCancellation()
+                                pressed = false
+                                if (up != null) {
+                                    onClick()
+                                }
+                            }
+                        }
                 } else {
                     Modifier
                 }

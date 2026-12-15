@@ -115,9 +115,13 @@ interface NovaEngineBridge {
     ): RawPinyinEditResult
 
     /**
-     * 提交整句上屏时回调引擎（用于未来更新用户词频与上下文历史缓存）。
+     * 提交整句上屏时回调引擎（用于更新方案感知的用户词频、词对与上下文历史缓存）。
      */
-    fun onCommitSentence(committedText: String, chunks: List<Chunk>) {}
+    fun onCommitSentence(
+        committedText: String,
+        chunks: List<Chunk>,
+        options: EngineOptions = EngineOptions()
+    ) {}
 
     /**
      * 清空会话内部状态（切换焦点、取消输入或上屏后调用）。

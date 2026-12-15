@@ -15,6 +15,8 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.InputMethodSubtype
 import android.widget.FrameLayout
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -39,6 +41,8 @@ import com.novaime.android.engine.NovaSentenceEngine
 import com.novaime.android.model.Chunk
 import com.novaime.android.model.CursorDirection
 import com.novaime.android.model.ImeActionType
+import com.novaime.android.model.InputMode
+import com.novaime.android.model.KeyboardPage
 import com.novaime.android.model.TextContextAction
 import com.novaime.android.settings.NovaSettingsRepository
 import com.novaime.android.settings.OneHandedMode
@@ -176,7 +180,9 @@ class NovaInputMethodService : InputMethodService() {
             }
             ic.performContextMenuAction(id)
             if (action == TextContextAction.COPY || action == TextContextAction.CUT) {
-                clipboardStore.captureCurrentSystemClip()
+                if (settingsRepo.settings.value.clipboardHistoryEnabled) {
+                    clipboardStore.captureCurrentSystemClip(enabled = true)
+                }
             }
         }
 
@@ -229,15 +235,21 @@ class NovaInputMethodService : InputMethodService() {
         lexiconStore = NovaLexiconStore.getInstance(this)
         modelManager = NeuralModelManager.getInstance(this)
         clipboardStore = ClipboardHistoryStore.getInstance(this)
-        clipboardStore.startListening()
+        // 严格遵守用户剪贴板历史开关，绝不在关闭时擅自监听剪贴板
+        clipboardStore.setHistoryEnabled(settingsRepo.settings.value.clipboardHistoryEnabled)
         engine = NovaSentenceEngine(lexiconStore, modelManager.neuralLm)
         stateMachine = NovaImeStateMachine(
             engine = engine,
             hostPort = hostPort,
             settingsProvider = { settingsRepo.settings.value }
         )
-        // 后台异步预热 142k 词库与内置基础 GPT-2 神经语言模型
+        // 后台异步预热 191k 词库与内置基础 GPT-2 神经语言模型，同时实时同步剪贴板监听开关
         serviceScope.launch { lexiconStore.ensureLoaded() }
+        serviceScope.launch {
+            settingsRepo.settings.collect { s ->
+                clipboardStore.setHistoryEnabled(s.clipboardHistoryEnabled)
+            }
+        }
         modelManager.ensureInitializedAsync()
         imeLifecycleOwner.onCreate()
     }
@@ -421,14 +433,43 @@ class NovaInputMethodService : InputMethodService() {
         pendingInternalUpdates = 0
 
         val mappedAction = mapEditorAction(info)
-        stateMachine.onStartSession(imeAction = mappedAction, resetDegraded = true)
+        val routing = resolveInputFieldRouting(
+            inputType = currentInputTypeRaw,
+            subtypeLocale = currentSubtypeLocale()
+        )
+        stateMachine.onStartSession(
+            imeAction = mappedAction,
+            resetDegraded = true,
+            inputModeOverride = routing.inputModeOverride,
+            initialKeyboardPage = routing.initialPage,
+            isPasswordField = routing.isPassword
+        )
+    }
+
+    override fun onCurrentInputMethodSubtypeChanged(newSubtype: InputMethodSubtype?) {
+        super.onCurrentInputMethodSubtypeChanged(newSubtype)
+        val locale = newSubtype?.locale.orEmpty()
+        if (locale.startsWith("en", ignoreCase = true)) {
+            stateMachine.onSubtypeInputModeChanged(InputMode.ENGLISH)
+        } else if (locale.startsWith("zh", ignoreCase = true)) {
+            stateMachine.onSubtypeInputModeChanged(InputMode.CHINESE)
+        }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        // 隐藏键盘或离开输入框前显式结束宿主 composing 区间，防止残留悬空下划线/脏预编辑文本
+        if (expectedComposingText.isNotEmpty() || stateMachine.uiState.value.hasComposingContent) {
+            runCatching { currentInputConnection?.finishComposingText() }
+        }
         expectedComposingText = ""
         pendingInternalUpdates = 0
         stateMachine.onResetBuffer(clearHostComposing = false)
+    }
+
+    private fun currentSubtypeLocale(): String {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return ""
+        return runCatching { imm.currentInputMethodSubtype?.locale.orEmpty() }.getOrDefault("")
     }
 
     override fun onUpdateSelection(
@@ -571,6 +612,73 @@ class NovaInputMethodService : InputMethodService() {
                 AudioManager.FX_KEYPRESS_STANDARD
             }
             audio?.playSoundEffect(effect, volume)
+        }
+    }
+
+    internal data class InputFieldRouting(
+        val inputModeOverride: InputMode?,
+        val initialPage: KeyboardPage,
+        val isPassword: Boolean
+    )
+
+    companion object {
+        /**
+         * 纯函数映射 `EditorInfo.inputType` 与 IME Subtype locale：
+         * - 数字/电话/日期框自动打开九宫格数字键盘；
+         * - 密码/邮箱/URL 框自动切英文模式（密码框额外禁用中文预编辑与词库自学习）；
+         * - 系统 Subtype 为 `en_*` 时默认英文、`zh_*` 时默认中文。
+         */
+        internal fun resolveInputFieldRouting(
+            inputType: Int,
+            subtypeLocale: String
+        ): InputFieldRouting {
+            val typeClass = inputType and InputType.TYPE_MASK_CLASS
+            val variation = inputType and InputType.TYPE_MASK_VARIATION
+
+            if (typeClass == InputType.TYPE_CLASS_NUMBER ||
+                typeClass == InputType.TYPE_CLASS_PHONE ||
+                typeClass == InputType.TYPE_CLASS_DATETIME
+            ) {
+                return InputFieldRouting(
+                    inputModeOverride = InputMode.ENGLISH,
+                    initialPage = KeyboardPage.NUMPAD,
+                    isPassword = variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                )
+            }
+
+            if (typeClass == InputType.TYPE_CLASS_TEXT) {
+                val isPassword = variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                if (isPassword) {
+                    return InputFieldRouting(
+                        inputModeOverride = InputMode.ENGLISH,
+                        initialPage = KeyboardPage.ALPHA,
+                        isPassword = true
+                    )
+                }
+                val isAsciiField = variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
+                    variation == InputType.TYPE_TEXT_VARIATION_URI
+                if (isAsciiField) {
+                    return InputFieldRouting(
+                        inputModeOverride = InputMode.ENGLISH,
+                        initialPage = KeyboardPage.ALPHA,
+                        isPassword = false
+                    )
+                }
+            }
+
+            val subtypeMode = when {
+                subtypeLocale.startsWith("en", ignoreCase = true) -> InputMode.ENGLISH
+                subtypeLocale.startsWith("zh", ignoreCase = true) -> InputMode.CHINESE
+                else -> null
+            }
+            return InputFieldRouting(
+                inputModeOverride = subtypeMode,
+                initialPage = KeyboardPage.ALPHA,
+                isPassword = false
+            )
         }
     }
 }

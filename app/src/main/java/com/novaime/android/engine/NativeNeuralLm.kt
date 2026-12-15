@@ -3,6 +3,9 @@ package com.novaime.android.engine
 import android.util.Log
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /**
  * 神经网络字符级 Beam Search 单条完整候选结果。
@@ -44,7 +47,12 @@ class NativeNeuralLm : NeuralSentenceReranker {
     override val isReady: Boolean
         get() = nativeHandle != 0L
 
-    private val lock = Any()
+    /**
+     * 读写锁彻底防止模型热切换 / 卸载与后台 JNI 推理之间的 Use-After-Free：
+     * - `beamDecode` / `scoreCandidates` 持有读锁（在释放前保证 `nativeHandle` 绝对不被销毁）；
+     * - `loadModel` / `close` 持有排他写锁（严格等待所有在途 JNI 调用彻底结束后才调用 `nativeDestroy`）。
+     */
+    private val rwLock = ReentrantReadWriteLock()
 
     fun loadModel(
         modelFile: File,
@@ -53,14 +61,14 @@ class NativeNeuralLm : NeuralSentenceReranker {
         threads: Int = defaultMobileThreads()
     ): Boolean {
         if (!libraryLoaded.get()) {
-            Log.w(TAG, "libnova_lm_jni.so unavailable on this ABI/runtime; falling back to Stage-1.")
+            Log.w(TAG, "libnova_lm_jni unavailable on this ABI/runtime; falling back to Stage-1.")
             return false
         }
         if (!modelFile.isFile || modelFile.length() < 1024L) {
             Log.w(TAG, "Model file missing or invalid: ${modelFile.absolutePath}")
             return false
         }
-        synchronized(lock) {
+        return rwLock.write {
             unloadLocked()
             val charmapPath = charmapFile?.takeIf { it.isFile }?.absolutePath.orEmpty()
             val handle = runCatching {
@@ -72,10 +80,11 @@ class NativeNeuralLm : NeuralSentenceReranker {
             if (handle != 0L) {
                 nativeHandle = handle
                 activeModelName = displayName
-                Log.i(TAG, "Nova TreeLM ready: $displayName (${modelFile.length() / (1024 * 1024)} MB, $threads threads)")
-                return true
+                Log.i(TAG, "Nova TreeLM ready ($activeNativeVariant): $displayName (${modelFile.length() / (1024 * 1024)} MB, $threads threads)")
+                true
+            } else {
+                false
             }
-            return false
         }
     }
 
@@ -85,19 +94,22 @@ class NativeNeuralLm : NeuralSentenceReranker {
         lockedChars: List<String>,
         beamWidth: Int
     ): List<NeuralBeamHypothesis>? {
-        val handle = nativeHandle
-        if (handle == 0L || zrmCodes.isEmpty()) return null
-        val raw = runCatching {
-            nativeBeamDecode(
-                handle,
-                contextBefore,
-                zrmCodes.toTypedArray(),
-                lockedChars.toTypedArray(),
-                beamWidth
-            )
-        }.onFailure {
-            Log.e(TAG, "nativeBeamDecode failed", it)
-        }.getOrNull() ?: return null
+        if (zrmCodes.isEmpty()) return null
+        val raw = rwLock.read {
+            val handle = nativeHandle
+            if (handle == 0L) return null
+            runCatching {
+                nativeBeamDecode(
+                    handle,
+                    contextBefore,
+                    zrmCodes.toTypedArray(),
+                    lockedChars.toTypedArray(),
+                    beamWidth
+                )
+            }.onFailure {
+                Log.e(TAG, "nativeBeamDecode failed", it)
+            }.getOrNull()
+        } ?: return null
 
         val out = ArrayList<NeuralBeamHypothesis>(raw.size)
         for (item in raw) {
@@ -111,17 +123,20 @@ class NativeNeuralLm : NeuralSentenceReranker {
     }
 
     override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray? {
-        val handle = nativeHandle
-        if (handle == 0L || candidates.isEmpty()) return null
-        return runCatching {
-            nativeScoreCandidates(handle, contextBefore, candidates.toTypedArray())
-        }.onFailure {
-            Log.e(TAG, "nativeScoreCandidates failed", it)
-        }.getOrNull()
+        if (candidates.isEmpty()) return null
+        return rwLock.read {
+            val handle = nativeHandle
+            if (handle == 0L) return null
+            runCatching {
+                nativeScoreCandidates(handle, contextBefore, candidates.toTypedArray())
+            }.onFailure {
+                Log.e(TAG, "nativeScoreCandidates failed", it)
+            }.getOrNull()
+        }
     }
 
     fun close() {
-        synchronized(lock) { unloadLocked() }
+        rwLock.write { unloadLocked() }
     }
 
     private fun unloadLocked() {
@@ -147,12 +162,57 @@ class NativeNeuralLm : NeuralSentenceReranker {
         private const val TAG = "NativeNeuralLm"
         private val libraryLoaded = AtomicBoolean(false)
 
+        @Volatile
+        var activeNativeVariant: String = "unavailable"
+            private set
+
         init {
-            val ok = runCatching {
+            val preferDotprod = cpuSupportsArmDotprodAndFp16()
+            val ok = if (preferDotprod) {
+                runCatching {
+                    System.loadLibrary("nova_lm_jni_dotprod")
+                    activeNativeVariant = "ARMv8.2+ dotprod/fp16"
+                    true
+                }.getOrElse {
+                    loadBaselineLibrary()
+                }
+            } else {
+                loadBaselineLibrary()
+            }
+            libraryLoaded.set(ok)
+        }
+
+        private fun loadBaselineLibrary(): Boolean {
+            return runCatching {
                 System.loadLibrary("nova_lm_jni")
+                activeNativeVariant = "ARMv8.0 baseline"
                 true
             }.getOrDefault(false)
-            libraryLoaded.set(ok)
+        }
+
+        /**
+         * 运行时探测 CPU 是否同时支持 ARMv8.2 `asimddp` (dotprod) 与 `asimdhp`/`fphp` (fp16)：
+         * 老款 ARMv8.0 / 8.1 设备（如 Cortex-A53）自动回退基线 `libnova_lm_jni.so`，杜绝 SIGILL 崩溃！
+         */
+        internal fun parseArmDotprodFp16Support(cpuInfoText: String): Boolean {
+            val featureLine = cpuInfoText.lineSequence()
+                .firstOrNull { it.startsWith("Features", ignoreCase = true) }
+                ?: return false
+            val tokens = featureLine.substringAfter(':').lowercase()
+                .split(' ', '\t')
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val hasDotprod = "asimddp" in tokens
+            val hasFp16 = "asimdhp" in tokens || "fphp" in tokens
+            return hasDotprod && hasFp16
+        }
+
+        private fun cpuSupportsArmDotprodAndFp16(): Boolean {
+            return runCatching {
+                val file = File("/proc/cpuinfo")
+                if (!file.canRead()) return@runCatching false
+                parseArmDotprodFp16Support(file.readText())
+            }.getOrDefault(false)
         }
 
         fun isNativeLibraryAvailable(): Boolean = libraryLoaded.get()

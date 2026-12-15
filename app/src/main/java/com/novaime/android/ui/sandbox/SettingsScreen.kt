@@ -798,8 +798,8 @@ private fun AboutSettingsPage(
     Text("Nova 星语输入法 Android", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
     Text(
         text = "版本：${BuildConfig.VERSION_NAME}\n" +
-            "前端架构：Jetpack Compose + Material 3（44dp 固定顶栏原地变形）\n" +
-            "解码引擎：NovaSentenceEngine（万象+Nova 92k 词库 + 35k Bigram + 官方 4 套双拼表，预留 librime+nova-lm JNI 接口）\n" +
+            "前端架构：Jetpack Compose + Material 3（44dp 固定顶栏原地变形 + 真悬浮窗口）\n" +
+            "解码引擎：NovaSentenceEngine（191k 万象+Nova 词库 + 35k Bigram + 4 套官方双拼 + 内置 ggml/TreeLM 神经网络）\n" +
             "当前词库状态：${if (lexiconStore.isLoaded) "已就绪 (${lexiconStore.entryCount} 词条)" else "按需加载"}",
         fontSize = 13.sp,
         color = cs.onSurfaceVariant,

@@ -36,6 +36,10 @@ enum class PinyinScheme(val label: String, val shortLabel: String, val assetFile
 
     val isShuangpin: Boolean
         get() = assetFile != null
+
+    /** 微软双拼与搜狗双拼使用 `;` 作为 `ing` 韵母键。 */
+    val usesSemicolonKey: Boolean
+        get() = this == MSPY_SHUANGPIN || this == SOGOU_SHUANGPIN
 }
 
 /**

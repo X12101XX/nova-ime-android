@@ -64,6 +64,11 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -438,33 +443,49 @@ private fun ClipboardCard(
                     Modifier.border(1.dp, cs.primary.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
                 } else Modifier
             )
-            .pointerInput(onPaste) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    pressed = true
-                    var released = false
-                    while (true) {
-                        val ev = awaitPointerEvent(PointerEventPass.Main)
-                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!ch.pressed) {
-                            released = true
-                            break
-                        }
-                    }
-                    pressed = false
-                    if (released) onPaste()
-                }
-            }
             .padding(horizontal = 9.dp, vertical = 7.dp)
     ) {
-        Text(
-            text = entry.text,
-            color = cs.onSurface,
-            fontSize = 13.sp,
-            lineHeight = 17.sp,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
+        // 仅正文区域响应粘贴点击，与底部「置顶/删除」按钮手势完全隔离，绝不会删除/置顶时误触发粘贴！
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    contentDescription = "粘贴：${entry.text.take(32)}"
+                    onClick(label = "粘贴") {
+                        onPaste()
+                        true
+                    }
+                }
+                .pointerInput(onPaste) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        down.consume()
+                        pressed = true
+                        var released = false
+                        while (true) {
+                            val ev = awaitPointerEvent(PointerEventPass.Main)
+                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!ch.pressed) {
+                                ch.consume()
+                                released = true
+                                break
+                            }
+                        }
+                        pressed = false
+                        if (released) onPaste()
+                    }
+                }
+        ) {
+            Text(
+                text = entry.text,
+                color = cs.onSurface,
+                fontSize = 13.sp,
+                lineHeight = 17.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
         Spacer(Modifier.height(4.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -774,9 +795,18 @@ private fun RepeatableDirectionButton(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(if (pressed) cs.surfaceContainerHigh else containerColor)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                this.contentDescription = contentDescription
+                onClick(label = contentDescription) {
+                    onStep()
+                    true
+                }
+            }
             .pointerInput(onStep) {
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = true)
+                    down.consume()
                     pressed = true
                     var repeated = false
                     val job = scope.launch {
@@ -817,15 +847,24 @@ private fun PanelActionButton(
         modifier = modifier
             .clip(shape)
             .background(if (pressed) pressedColor else normalColor)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                onClick {
+                    onClick()
+                    true
+                }
+            }
             .pointerInput(onClick) {
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = true)
+                    down.consume()
                     pressed = true
                     var released = false
                     while (true) {
                         val ev = awaitPointerEvent(PointerEventPass.Main)
                         val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                         if (!ch.pressed) {
+                            ch.consume()
                             released = true
                             break
                         }

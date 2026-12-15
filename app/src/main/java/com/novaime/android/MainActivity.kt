@@ -1,5 +1,6 @@
 package com.novaime.android
 
+import android.content.Intent
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -17,6 +18,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -39,8 +41,21 @@ import com.novaime.android.ui.theme.NovaImeTheme
  */
 class MainActivity : ComponentActivity() {
 
+    private val openSettingsNonce = mutableIntStateOf(0)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_SETTINGS_TAB, false)) {
+            openSettingsNonce.intValue++
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra(EXTRA_OPEN_SETTINGS_TAB, false) == true) {
+            openSettingsNonce.intValue++
+        }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT)
@@ -55,6 +70,15 @@ class MainActivity : ComponentActivity() {
             var inSandbox by rememberSaveable { mutableStateOf(false) }
             var sandboxStartInResize by rememberSaveable { mutableStateOf(false) }
             var settingsDest by rememberSaveable { mutableStateOf(SettingsDestination.HOME) }
+
+            // 响应键盘内「完整设置」按钮传入的 EXTRA_OPEN_SETTINGS_TAB，确保立刻切回设置主页
+            LaunchedEffect(openSettingsNonce.intValue) {
+                if (openSettingsNonce.intValue > 0) {
+                    inSandbox = false
+                    sandboxStartInResize = false
+                    settingsDest = SettingsDestination.HOME
+                }
+            }
 
             val darkTheme = when (settings.themeMode) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()

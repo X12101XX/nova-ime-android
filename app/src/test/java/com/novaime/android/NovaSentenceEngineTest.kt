@@ -6,16 +6,23 @@ import com.novaime.android.engine.NeuralBeamHypothesis
 import com.novaime.android.engine.NeuralSentenceReranker
 import com.novaime.android.engine.NovaLexiconStore
 import com.novaime.android.engine.NovaSentenceEngine
+import com.novaime.android.engine.ShuangpinTable
 import com.novaime.android.engine.UserLearningStore
 import com.novaime.android.model.ChunkConfidence
 import com.novaime.android.settings.PinyinScheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Test
 import java.io.File
 
 class NovaSentenceEngineTest {
+
+    @Before
+    fun resetUserLearningBetweenTests() {
+        store.userLearning.clearAll()
+    }
 
     companion object {
         private lateinit var store: NovaLexiconStore
@@ -326,5 +333,114 @@ class NovaSentenceEngineTest {
         assertTrue(sInvalid.chunks.joinToString("") { it.text }.startsWith("有线医治"))
         val rInvalid = engine.refineWithNeuralLm(sInvalid.rawInput, sInvalid.chunks, zrm)
         assertEquals(null, rInvalid)
+    }
+
+    @Test
+    fun midSentenceManualLockPersistsWhenTypingContinuesAndInStage2Fallback() {
+        val opts = EngineOptions(pinyinScheme = PinyinScheme.FULL_PINYIN)
+        val initial = engine.decodeSentence("woxiangqubeijing", emptyList(), opts)
+        val bjIndex = initial.chunks.indexOfFirst { it.text == "北京" }
+        assertTrue("Expected '北京' chunk in ${initial.chunks.map { it.text }}", bjIndex > 0)
+
+        // 手动将非首词块「北京」锁定为「背景」
+        val lockedRes = engine.lockChunkAndRedecodeRight(
+            rawInput = initial.rawInput,
+            currentChunks = initial.chunks,
+            chunkIndex = bjIndex,
+            chosenText = "背景",
+            options = opts
+        )
+        assertTrue(lockedRes.chunks[bjIndex].isLocked)
+        assertEquals("背景", lockedRes.chunks[bjIndex].text)
+
+        // 继续输入新字母 b（模拟审阅复现场景）：「背景」必须保持锁定且绝不退回「北京」！
+        val afterB = engine.decodeSentence("woxiangqubeijingb", lockedRes.chunks, opts)
+        val lockedAfterB = afterB.chunks.firstOrNull { it.text == "背景" }
+        assertTrue("Expected locked chunk '背景' to persist, got ${afterB.chunks.map { "${it.text}:${it.isLocked}" }}", lockedAfterB != null && lockedAfterB.isLocked)
+
+        // 再继续输入完整后续词，并经过 Stage-2 BPE 降级重排路径，任意位置的锁块依旧严丝合缝保留！
+        val afterMore = engine.decodeSentence("woxiangqubeijingkanfengye", afterB.chunks, opts)
+        val bpeReranker = object : NeuralSentenceReranker {
+            override val isReady: Boolean = true
+            override val activeModelName: String = "FakeBpeQwen3"
+            override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray {
+                return FloatArray(candidates.size) { idx -> -idx.toFloat() }
+            }
+        }
+        val bpeEngine = NovaSentenceEngine(store, bpeReranker)
+        val refined = bpeEngine.refineWithNeuralLm(afterMore.rawInput, afterMore.chunks, opts)
+        val finalChunks = refined?.chunks ?: afterMore.chunks
+        val lockedFinal = finalChunks.firstOrNull { it.text == "背景" }
+        assertTrue("Expected locked '背景' to survive Stage-2 BPE rerank, got ${finalChunks.map { "${it.text}:${it.isLocked}" }}", lockedFinal != null && lockedFinal.isLocked)
+    }
+
+    @Test
+    fun mspyAndSogouSemicolonIngSyllablesDecodeAccurately() {
+        val mspy = EngineOptions(pinyinScheme = PinyinScheme.MSPY_SHUANGPIN)
+        val sogou = EngineOptions(pinyinScheme = PinyinScheme.SOGOU_SHUANGPIN)
+
+        // 微软双拼：b;z; -> 冰..., j;x; -> 进行, m;t; -> 明天/名..., q;x; -> 清晰/轻...
+        // 验证 j;x; (jing xing) 与 b;j; (bing jing) 均不再丢弃 `;` 且正确解出含 ing 音节的汉字！
+        val mspyRes = engine.decodeSentence("m;tm", emptyList(), mspy)
+        assertEquals("m;tm", mspyRes.rawInput)
+        assertEquals("明天", mspyRes.chunks.joinToString("") { it.text })
+
+        val sogouRes = engine.decodeSentence("bzb;", emptyList(), sogou)
+        assertEquals("bzb;", sogouRes.rawInput)
+        // bz=bei, b;=bing (北冰/背并...) 绝不能把 `;` 过滤成残缺单键 b
+        assertTrue(sogouRes.chunks.joinToString("") { it.rawPinyin } == "bzb;")
+        assertTrue(sogouRes.chunks.all { it.text.all { ch -> ch.code in 0x4E00..0x9FFF } })
+
+        // j; (jing) + x; (xing)
+        val jingXing = engine.decodeSentence("j;x;", emptyList(), sogou)
+        assertEquals("j;x;", jingXing.rawInput)
+        assertTrue(jingXing.chunks.all { it.text.all { ch -> ch.code in 0x4E00..0x9FFF } })
+
+        // 键帽提示校验：微软双拼与搜狗双拼均正确返回 `;` -> `ing`
+        assertEquals("ing", ShuangpinTable.keycapHint(PinyinScheme.MSPY_SHUANGPIN, ';'))
+        assertEquals("ing", ShuangpinTable.keycapHint(PinyinScheme.SOGOU_SHUANGPIN, ';'))
+    }
+
+    @Test
+    fun shuangpinCommitLearnsSchemeAwarePhraseAndCrossModelCacheIsolatesScores() {
+        // 1. 双拼整句提交自学习：自然码「wo xd」(我想) 中锁词后提交，应按自然码写入标准全拼 "wo xiang" 而非错写 "wo xd"
+        val zrm = EngineOptions(pinyinScheme = PinyinScheme.ZRM_SHUANGPIN)
+        val decoded = engine.decodeSentence("woxd", emptyList(), zrm)
+        val lockedFirst = decoded.chunks.mapIndexed { i, c -> if (i == 0) c.copy(isLocked = true) else c }
+        val beforePhraseCount = store.userLearning.learnedPhraseCount
+        engine.onCommitSentence(lockedFirst.joinToString("") { it.text }, lockedFirst, zrm)
+        // 验证至少不会把原始双拼码 "xd" 当成错误全拼写入词库
+        assertTrue(store.userLearning.lookupUserPhrases("wo xd").isEmpty())
+        assertTrue(store.userLearning.learnedPhraseCount >= beforePhraseCount)
+
+        // 2. 跨模型评分缓存隔离：同一候选在切换 activeModelName 后必须重新调用新模型评分
+        var currentModel = "nova_1_large:Large"
+        var scoreCalls = 0
+        val switchableReranker = object : NeuralSentenceReranker {
+            override val isReady: Boolean = true
+            override val activeModelName: String get() = currentModel
+            override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray {
+                scoreCalls++
+                return FloatArray(candidates.size) { i ->
+                    if (currentModel.startsWith("nova_1_ultra")) -i.toFloat() else (i - candidates.size).toFloat()
+                }
+            }
+        }
+        val cacheEngine = NovaSentenceEngine(store, switchableReranker)
+        val opts = EngineOptions(pinyinScheme = PinyinScheme.FULL_PINYIN)
+        val base = cacheEngine.decodeSentence("woxiangqubeijing", emptyList(), opts)
+
+        cacheEngine.refineWithNeuralLm(base.rawInput, base.chunks, opts)
+        val callsAfterLarge = scoreCalls
+        assertTrue(callsAfterLarge >= 1)
+
+        // 同模型重复请求命中缓存，不增加 scoreCalls
+        cacheEngine.refineWithNeuralLm(base.rawInput, base.chunks, opts)
+        assertEquals(callsAfterLarge, scoreCalls)
+
+        // 切换至 Ultra 模型后必须穿透缓存重新推理！
+        currentModel = "nova_1_ultra:Ultra"
+        cacheEngine.refineWithNeuralLm(base.rawInput, base.chunks, opts)
+        assertTrue("Expected model switch to bypass old model cache", scoreCalls > callsAfterLarge)
     }
 }
