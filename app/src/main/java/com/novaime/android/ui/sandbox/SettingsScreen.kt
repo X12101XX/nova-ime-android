@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.LibraryBooks
 import androidx.compose.material.icons.rounded.Gesture
 import androidx.compose.material.icons.rounded.Height
 import androidx.compose.material.icons.rounded.Info
@@ -77,6 +78,7 @@ enum class SettingsDestination(val title: String) {
     PREFERENCES("偏好设置"),
     THEME("主题与外观"),
     CORRECTION("更正与星语引擎"),
+    LEXICON("词库与短语管理"),
     GESTURES("滑行控制"),
     ABOUT("关于与重置")
 }
@@ -107,6 +109,7 @@ fun SettingsScreen(
         when (dest) {
             SettingsDestination.HOME -> SettingsHomeList(
                 settings = settings,
+                lexiconStore = lexiconStore,
                 onNavigate = onNavigate,
                 onOpenSandbox = { onOpenSandbox(false) }
             )
@@ -144,8 +147,16 @@ fun SettingsScreen(
                     settings = settings,
                     settingsRepo = settingsRepo,
                     lexiconStore = lexiconStore,
-                    modelManager = modelManager
+                    modelManager = modelManager,
+                    onOpenLexiconManagement = { onNavigate(SettingsDestination.LEXICON) }
                 )
+            }
+
+            SettingsDestination.LEXICON -> SubSettingsContainer(
+                title = dest.title,
+                onBack = { onNavigate(SettingsDestination.HOME) }
+            ) {
+                LexiconManagementPage(lexiconStore = lexiconStore)
             }
 
             SettingsDestination.GESTURES -> SubSettingsContainer(
@@ -171,10 +182,15 @@ fun SettingsScreen(
 @Composable
 private fun SettingsHomeList(
     settings: NovaSettings,
+    lexiconStore: NovaLexiconStore,
     onNavigate: (SettingsDestination) -> Unit,
     onOpenSandbox: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
+    val lexiconVersion by lexiconStore.lexiconVersion.collectAsState()
+    val dictCount = remember(lexiconVersion) { lexiconStore.customDicts.listDicts().size }
+    val phraseCount = remember(lexiconVersion) { lexiconStore.customPhrases.count }
+    val learnedPhraseCount = remember(lexiconVersion) { lexiconStore.userLearning.learnedPhraseCount }
 
     Column(
         modifier = Modifier
@@ -220,6 +236,17 @@ private fun SettingsHomeList(
             title = "更正与星语引擎",
             subtitle = "内置 GPT-2 神经网络 · 142k 词库自学习 · 按需模型管理",
             onClick = { onNavigate(SettingsDestination.CORRECTION) }
+        )
+
+        GboardCategoryRow(
+            icon = Icons.AutoMirrored.Rounded.LibraryBooks,
+            title = "词库与短语管理",
+            subtitle = if (dictCount > 0 || phraseCount > 0 || learnedPhraseCount > 0) {
+                "$dictCount 个外部词库 · $phraseCount 条短语 · $learnedPhraseCount 个个人词条"
+            } else {
+                "导入 .dict.yaml / .txt 词库 · 添加整句词条 · 自定义短语"
+            },
+            onClick = { onNavigate(SettingsDestination.LEXICON) }
         )
 
         GboardCategoryRow(
@@ -624,10 +651,12 @@ private fun CorrectionAndEnginePage(
     settings: NovaSettings,
     settingsRepo: NovaSettingsRepository,
     lexiconStore: NovaLexiconStore,
-    modelManager: NeuralModelManager
+    modelManager: NeuralModelManager,
+    onOpenLexiconManagement: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     val modelStatus by modelManager.status.collectAsState()
+    val lexiconVersion by lexiconStore.lexiconVersion.collectAsState()
     var learningRefreshTick by remember { mutableIntStateOf(0) }
 
     SectionLabel("神经网络模型管理（基础内置 · 快速/高级按需下载）")
@@ -705,9 +734,9 @@ private fun CorrectionAndEnginePage(
     HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.35f))
 
     SectionLabel("持久化词库自学习")
-    val learnedWords = remember(learningRefreshTick) { lexiconStore.userLearning.learnedWordCount }
-    val learnedPhrases = remember(learningRefreshTick) { lexiconStore.userLearning.learnedPhraseCount }
-    val learnedBigrams = remember(learningRefreshTick) { lexiconStore.userLearning.learnedBigramCount }
+    val learnedWords = remember(learningRefreshTick, lexiconVersion) { lexiconStore.userLearning.learnedWordCount }
+    val learnedPhrases = remember(learningRefreshTick, lexiconVersion) { lexiconStore.userLearning.learnedPhraseCount }
+    val learnedBigrams = remember(learningRefreshTick, lexiconVersion) { lexiconStore.userLearning.learnedBigramCount }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
@@ -727,12 +756,20 @@ private fun CorrectionAndEnginePage(
         Spacer(Modifier.width(8.dp))
         OutlinedButton(
             onClick = {
-                lexiconStore.userLearning.clearAll()
+                lexiconStore.clearUserLearning()
                 learningRefreshTick++
             }
         ) {
             Text("清空", fontSize = 12.sp)
         }
+    }
+    OutlinedButton(
+        onClick = onOpenLexiconManagement,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Icon(Icons.AutoMirrored.Rounded.LibraryBooks, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text("导入外部词库与管理自定义短语")
     }
 
     HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.35f))

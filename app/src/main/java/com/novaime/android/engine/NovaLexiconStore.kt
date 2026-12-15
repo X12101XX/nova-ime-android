@@ -2,6 +2,9 @@ package com.novaime.android.engine
 
 import android.content.Context
 import com.novaime.android.settings.PinyinScheme
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
@@ -17,16 +20,20 @@ data class LexiconEntry(
 )
 
 /**
- * 本地高速词库 + 二元语法（Bigram）+ 持久化词库自学习仓库。
+ * 本地高速词库 + 二元语法（Bigram）+ 外部导入词库 + 自定义短语 + 持久化词库自学习仓库。
  *
  * - 词库资产：`assets/nova_lexicon.tsv`（142,806 条万象 + Nova 60M 语料高频词条）
  * - 二元语法：`assets/nova_bigrams.tsv`（35,000 条真实高频词对上下文转移加权）
  * - 双拼表：`assets/schemes/{zrm,flypy,mspy,sogou}.tsv`
- * - 自学习持久化：`UserLearningStore`（重启不丢失，自动学习个人新词与搭配）
+ * - 外部词库：`CustomDictStore`（支持导入 `.txt` / `.tsv` / `.dict.yaml` / `.novaplugin`，实时启用/停用）
+ * - 自定义短语：`CustomPhraseStore`（精确码置顶，支持长句/符号与时间日期模板）
+ * - 自学习持久化：`UserLearningStore`（重启不丢失，支持手动添加 2～6 字词条与自动学习个人新词与搭配）
  */
 class NovaLexiconStore private constructor(
     private val openAsset: (String) -> InputStream,
-    val userLearning: UserLearningStore
+    val userLearning: UserLearningStore,
+    val customDicts: CustomDictStore,
+    val customPhrases: CustomPhraseStore
 ) {
     private val entries = HashMap<String, List<LexiconEntry>>(120_000)
     private val validSyllables = HashSet<String>(512)
@@ -35,6 +42,11 @@ class NovaLexiconStore private constructor(
     private val shuangpinTables = HashMap<PinyinScheme, ShuangpinTable>()
     /** 标准全拼音节 -> 2 位 ZRM 编码反查表（供 GPT-2 charmap 字符级 Beam Search 统一使用）。 */
     private val quanpinToZrm = HashMap<String, String>(512)
+    /** 2 位 ZRM 编码 -> 标准全拼音节正查表（供手动添加整句词条支持自然码输入）。 */
+    private val zrmToQuanpin = HashMap<String, String>(512)
+
+    private val _lexiconVersion = MutableStateFlow(0L)
+    val lexiconVersion: StateFlow<Long> = _lexiconVersion.asStateFlow()
 
     @Volatile
     var isLoaded: Boolean = false
@@ -45,6 +57,9 @@ class NovaLexiconStore private constructor(
 
     var bigramCount: Int = 0
         private set
+
+    val maxCustomSyllables: Int
+        get() = maxOf(customDicts.snapshot.maxSyllables, userLearning.maxPhraseSyllables)
 
     @Synchronized
     fun ensureLoaded() {
@@ -76,13 +91,18 @@ class NovaLexiconStore private constructor(
         return validSyllables.any { it.startsWith(prefix) }
     }
 
+    fun isProtectedCustomEntry(pinyinKey: String, word: String): Boolean {
+        return customDicts.isProtectedEntry(pinyinKey, word) || userLearning.isUserPhrase(pinyinKey, word)
+    }
+
     fun lookupExact(pinyinKey: String): List<LexiconEntry> {
         ensureLoaded()
         val base = entries[pinyinKey]
+        val custom = customDicts.lookupExact(pinyinKey)
         val learned = userLearning.lookupUserPhrases(pinyinKey)
-        if (base == null && learned.isEmpty()) return emptyList()
+        if (base == null && custom.isEmpty() && learned.isEmpty()) return emptyList()
 
-        if (learned.isEmpty() && userLearning.learnedWordCount == 0) {
+        if (custom.isEmpty() && learned.isEmpty() && userLearning.learnedWordCount == 0) {
             return base ?: emptyList()
         }
 
@@ -91,6 +111,14 @@ class NovaLexiconStore private constructor(
             for (e in base) {
                 val boost = userLearning.wordBoost(e.word)
                 merged[e.word] = if (boost == 0) e else e.copy(logScore = e.logScore + boost)
+            }
+        }
+        for (c in custom) {
+            val boost = userLearning.wordBoost(c.word)
+            val scored = if (boost == 0) c else c.copy(logScore = c.logScore + boost)
+            val cur = merged[c.word]
+            if (cur == null || scored.logScore > cur.logScore) {
+                merged[c.word] = scored
             }
         }
         for (u in learned) {
@@ -104,7 +132,27 @@ class NovaLexiconStore private constructor(
 
     fun lookupAbbreviation(initials: String): List<LexiconEntry> {
         ensureLoaded()
-        return abbrEntries[initials] ?: emptyList()
+        val base = abbrEntries[initials]
+        val custom = customDicts.lookupAbbreviation(initials)
+        val learned = userLearning.lookupAbbreviation(initials)
+        if (custom.isEmpty() && learned.isEmpty()) {
+            return base ?: emptyList()
+        }
+        val merged = LinkedHashMap<String, LexiconEntry>()
+        base?.forEach { merged[it.word] = it }
+        custom.forEach { entry ->
+            val cur = merged[entry.word]
+            if (cur == null || entry.logScore > cur.logScore) {
+                merged[entry.word] = entry
+            }
+        }
+        learned.forEach { entry ->
+            val cur = merged[entry.word]
+            if (cur == null || entry.logScore > cur.logScore) {
+                merged[entry.word] = entry
+            }
+        }
+        return merged.values.sortedByDescending { it.logScore }
     }
 
     fun bigramBoost(prevWord: String?, currWord: String): Int {
@@ -127,6 +175,136 @@ class NovaLexiconStore private constructor(
         userLearning.recordBigram(prevWord, currWord, weight)
     }
 
+    // -------------------------------------------------------------------------
+    // 词库与短语管理接口（设置页调用后即时同步至输入法引擎）
+    // -------------------------------------------------------------------------
+
+    fun importDictFromStream(
+        inputStream: InputStream,
+        fileName: String,
+        displayName: String? = null
+    ): DictImportResult {
+        ensureLoaded()
+        val result = customDicts.importFromStream(
+            inputStream = inputStream,
+            fileName = fileName,
+            displayName = displayName,
+            isValidSyllable = { validSyllables.contains(it) }
+        )
+        bumpVersion()
+        return result
+    }
+
+    fun importDictFromText(
+        rawText: String,
+        fileName: String = "pasted_dict.txt",
+        displayName: String? = null
+    ): DictImportResult {
+        ensureLoaded()
+        val result = customDicts.importFromText(
+            rawText = rawText,
+            fileName = fileName,
+            displayName = displayName,
+            isValidSyllable = { validSyllables.contains(it) }
+        )
+        bumpVersion()
+        return result
+    }
+
+    fun setCustomDictEnabled(id: String, enabled: Boolean): Boolean {
+        val changed = customDicts.setDictEnabled(id, enabled)
+        if (changed) bumpVersion()
+        return changed
+    }
+
+    fun deleteCustomDict(id: String): Boolean {
+        val deleted = customDicts.deleteDict(id)
+        if (deleted) bumpVersion()
+        return deleted
+    }
+
+    fun resolveToSpaceSeparatedPinyin(rawCode: String, expectedWordLength: Int): String {
+        ensureLoaded()
+        val raw = rawCode.trim()
+            .lowercase()
+            .replace("ü", "v")
+            .replace("u:", "v")
+        require(raw.isNotEmpty()) { "请输入空格分隔全拼或自然码双拼编码。" }
+
+        val parts = raw.split(Regex("[\\s']+")).filter { it.isNotEmpty() }
+        if (parts.size == expectedWordLength) {
+            val normalized = parts.map { part ->
+                CustomDictStore.normalizeSyllable(part) { validSyllables.contains(it) }
+            }
+            if (normalized.all { it != null }) {
+                return normalized.filterNotNull().joinToString(" ")
+            }
+        }
+        if (parts.size == 1 && raw.all { it in 'a'..'z' } && raw.length == expectedWordLength * 2) {
+            val mapped = ArrayList<String>(expectedWordLength)
+            var ok = true
+            for (i in 0 until expectedWordLength) {
+                val pair = raw.substring(i * 2, i * 2 + 2)
+                val syl = zrmToQuanpin[pair]
+                if (syl == null) {
+                    ok = false
+                    break
+                }
+                mapped.add(syl)
+            }
+            if (ok) {
+                return mapped.joinToString(" ")
+            }
+        }
+        throw IllegalArgumentException(
+            "编码与字数（${expectedWordLength} 字）不匹配：请用空格分隔全拼（如 yong jie），或输入 ${expectedWordLength * 2} 位自然码。"
+        )
+    }
+
+    fun addManualWord(word: String, rawCode: String): String {
+        val cleanWord = word.trim()
+        require(cleanWord.length in 2..6 && cleanWord.none { it == '\t' || it == '\r' || it == '\n' || it == ' ' }) {
+            "整句词条需为 2～6 个字（不含空格）。更长或含符号请用「自定义短语」。"
+        }
+        val spacePinyin = resolveToSpaceSeparatedPinyin(rawCode, cleanWord.length)
+        userLearning.addManualWord(spacePinyin, cleanWord)
+        bumpVersion()
+        return spacePinyin
+    }
+
+    fun removeLearnedWord(pinyinKey: String, word: String): Boolean {
+        val removed = userLearning.removeLearnedPhrase(pinyinKey, word)
+        if (removed) bumpVersion()
+        return removed
+    }
+
+    fun clearUserLearning() {
+        userLearning.clearAll()
+        bumpVersion()
+    }
+
+    fun addCustomPhrase(text: String, code: String): CustomPhraseEntry {
+        val added = customPhrases.addPhrase(text, code)
+        bumpVersion()
+        return added
+    }
+
+    fun deleteCustomPhrase(text: String, code: String): Boolean {
+        val removed = customPhrases.deletePhrase(text, code)
+        if (removed) bumpVersion()
+        return removed
+    }
+
+    fun lookupCustomPhrases(code: String, nowMillis: Long = System.currentTimeMillis()): List<String> {
+        return customPhrases.lookup(code, nowMillis)
+    }
+
+    fun hasCustomPhraseCode(code: String): Boolean = customPhrases.hasCode(code)
+
+    private fun bumpVersion() {
+        _lexiconVersion.value = _lexiconVersion.value + 1L
+    }
+
     private fun loadShuangpinTables() {
         for (scheme in PinyinScheme.entries) {
             val path = scheme.assetFile ?: continue
@@ -136,7 +314,7 @@ class NovaLexiconStore private constructor(
                 }
             }
         }
-        // 构建全拼音节 -> 2 位 ZRM 编码反查表
+        // 构建全拼音节 <-> 2 位 ZRM 编码双向查表
         runCatching {
             openAsset("schemes/zrm.tsv").use { stream ->
                 BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
@@ -146,8 +324,13 @@ class NovaLexiconStore private constructor(
                         if (tab == 2) {
                             val code = line.substring(0, 2).lowercase()
                             val syl = line.substring(tab + 1).trim().lowercase()
-                            if (syl.isNotEmpty() && !quanpinToZrm.containsKey(syl)) {
-                                quanpinToZrm[syl] = code
+                            if (syl.isNotEmpty()) {
+                                if (!quanpinToZrm.containsKey(syl)) {
+                                    quanpinToZrm[syl] = code
+                                }
+                                if (!zrmToQuanpin.containsKey(code)) {
+                                    zrmToQuanpin[code] = syl
+                                }
                             }
                         }
                     }
@@ -259,18 +442,24 @@ class NovaLexiconStore private constructor(
             return androidInstance ?: synchronized(this) {
                 androidInstance ?: NovaLexiconStore(
                     openAsset = { path -> context.applicationContext.assets.open(path) },
-                    userLearning = UserLearningStore.getInstance(context)
+                    userLearning = UserLearningStore.getInstance(context),
+                    customDicts = CustomDictStore.getInstance(context),
+                    customPhrases = CustomPhraseStore.getInstance(context)
                 ).also { androidInstance = it }
             }
         }
 
         fun fromDirectory(
             assetsDir: File,
-            userLearning: UserLearningStore = UserLearningStore.inMemory()
+            userLearning: UserLearningStore = UserLearningStore.inMemory(),
+            customDicts: CustomDictStore = CustomDictStore.inMemory(),
+            customPhrases: CustomPhraseStore = CustomPhraseStore.inMemory()
         ): NovaLexiconStore {
             return NovaLexiconStore(
                 openAsset = { path -> FileInputStream(File(assetsDir, path)) },
-                userLearning = userLearning
+                userLearning = userLearning,
+                customDicts = customDicts,
+                customPhrases = customPhrases
             ).apply { ensureLoaded() }
         }
     }

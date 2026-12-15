@@ -30,9 +30,20 @@ class NovaSentenceEngine(
 
     private val genCounter = AtomicLong(1L)
 
+    @Volatile
+    private var lastObservedLexiconVersion: Long = -1L
+
     /** 神经重排结果 LRU 缓存，避免退格或重复前缀反复触发推理。 */
     private val neuralScoreCache = object : LinkedHashMap<String, FloatArray>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?): Boolean = size > 128
+    }
+
+    private fun invalidateCacheIfLexiconChanged() {
+        val currentVersion = store.lexiconVersion.value
+        if (currentVersion != lastObservedLexiconVersion) {
+            lastObservedLexiconVersion = currentVersion
+            synchronized(neuralScoreCache) { neuralScoreCache.clear() }
+        }
     }
 
     private data class SyllableNode(
@@ -109,7 +120,61 @@ class NovaSentenceEngine(
             return DecodeResult("", emptyList(), null)
         }
         store.ensureLoaded()
+        invalidateCacheIfLexiconChanged()
         val gen = genCounter.incrementAndGet()
+
+        val plainCode = clean.filter { it != '\'' }
+        if (!previousChunks.any { it.isLocked } && plainCode.isNotEmpty() && plainCode.all { it in 'a'..'z' }) {
+            val customPhrases = store.lookupCustomPhrases(plainCode)
+            if (customPhrases.isNotEmpty()) {
+                val normalChunks = decodeSegment(
+                    segment = clean,
+                    baseOffset = 0,
+                    leftContextWord = extractLastWordFromContext(options.contextBeforeCursor),
+                    fullContextBefore = options.contextBeforeCursor.takeLast(24),
+                    options = options,
+                    gen = gen,
+                    allowNeuralRerank = false
+                )
+                val seen = LinkedHashSet<String>()
+                val mergedCands = ArrayList<CandidateOption>(28)
+                customPhrases.forEachIndexed { idx, phrase ->
+                    if (seen.add(phrase)) {
+                        mergedCands.add(CandidateOption(phrase, share = 99, isModelRecommended = idx == 0))
+                    }
+                }
+                val normalSentence = normalChunks.joinToString("") { it.text }
+                if (normalSentence.isNotEmpty() && seen.add(normalSentence)) {
+                    mergedCands.add(CandidateOption(normalSentence, share = 80))
+                }
+                if (normalChunks.size == 1) {
+                    for (opt in normalChunks.first().candidates) {
+                        if (mergedCands.size >= 28) break
+                        if (seen.add(opt.text)) {
+                            mergedCands.add(opt.copy(isModelRecommended = false))
+                        }
+                    }
+                } else {
+                    normalChunks.firstOrNull()?.candidates?.take(8)?.forEach { opt ->
+                        if (mergedCands.size < 28 && seen.add(opt.text)) {
+                            mergedCands.add(opt.copy(isModelRecommended = false))
+                        }
+                    }
+                }
+                val phraseChunk = Chunk(
+                    id = "cp_${plainCode}_$gen",
+                    text = customPhrases.first(),
+                    rawPinyin = clean,
+                    rawRange = 0 until clean.length,
+                    confidence = ChunkConfidence.HIGH_CONFIDENCE,
+                    isLocked = false,
+                    candidates = mergedCands,
+                    decodeGeneration = gen,
+                    isNeuralRefined = false
+                )
+                return DecodeResult(rawInput = clean, chunks = listOf(phraseChunk), redecodedFromIndex = null)
+            }
+        }
 
         val lockedAnchors = collectValidLockedAnchors(clean, previousChunks)
         val combined = mutableListOf<Chunk>()
@@ -217,6 +282,10 @@ class NovaSentenceEngine(
         val clean = sanitizeRawInput(rawInput, options.pinyinScheme)
         if (clean.length < 2 || currentChunks.isEmpty()) return null
         store.ensureLoaded()
+        invalidateCacheIfLexiconChanged()
+        if (!currentChunks.any { it.isLocked } && store.lookupCustomPhrases(clean.filter { it != '\'' }).isNotEmpty()) {
+            return null
+        }
 
         // 1. 优先尝试电脑端同源的 GPT-2 字符级前缀树 Beam Search（任意位置锁词均逐字钉死！）
         val beamDecoded = tryCharacterLevelNeuralBeam(clean, currentChunks, options, reranker)
@@ -302,7 +371,9 @@ class NovaSentenceEngine(
         val fullPinyin: String,
         val rawText: String,
         val rawRange: IntRange,
-        val lockedChar: String
+        val lockedChar: String,
+        val isUserLocked: Boolean = false,
+        val protectedSpanLen: Int = 0
     )
 
     private fun tryCharacterLevelNeuralBeam(
@@ -400,12 +471,18 @@ class NovaSentenceEngine(
         for (chunk in chunks) {
             val raw = chunk.rawPinyin
             if (raw.isEmpty()) continue
-            val isLockedHan = chunk.isLocked && chunk.text.all { it.code in 0x4E00..0x9FFF }
+            val isHan = chunk.text.isNotEmpty() && chunk.text.all { it.code in 0x4E00..0x9FFF }
 
             if (scheme.isShuangpin && spTable != null) {
                 val tokens = spTable.decodeStream(raw)
                 // 存在末位不完整声母或非法码时暂不触发整句字符级 Beam，等待敲完该音节
                 if (tokens.isEmpty() || tokens.any { !it.isComplete || it.syllables.isEmpty() }) {
+                    return null
+                }
+                val canonicalChunkPy = tokens.joinToString(" ") { it.syllables.first() }
+                val isProtectedCustom = !chunk.isLocked && store.isProtectedCustomEntry(canonicalChunkPy, chunk.text)
+                val shouldPinChars = (chunk.isLocked || isProtectedCustom) && isHan && tokens.size == chunk.text.length
+                if (isProtectedCustom && !shouldPinChars) {
                     return null
                 }
                 for ((ti, tok) in tokens.withIndex()) {
@@ -415,35 +492,41 @@ class NovaSentenceEngine(
                     } else {
                         store.syllableToZrmCode(fullPy) ?: return null
                     }
-                    val pin = if (isLockedHan && tokens.size == chunk.text.length) {
-                        chunk.text[ti].toString()
-                    } else ""
+                    val pin = if (shouldPinChars) chunk.text[ti].toString() else ""
                     out.add(
                         AlignedSyllable(
                             zrmCode = zrm,
                             fullPinyin = fullPy,
                             rawText = tok.code,
                             rawRange = (chunk.rawRange.first + tok.rawRange.first)..(chunk.rawRange.first + tok.rawRange.last),
-                            lockedChar = pin
+                            lockedChar = pin,
+                            isUserLocked = chunk.isLocked,
+                            protectedSpanLen = if (isProtectedCustom && ti == 0) tokens.size else 0
                         )
                     )
                 }
             } else {
                 val syls = splitQuanpinRaw(raw)
                 if (syls.isEmpty() || syls.any { !store.isValidSyllable(it) }) return null
+                val canonicalChunkPy = syls.joinToString(" ")
+                val isProtectedCustom = !chunk.isLocked && store.isProtectedCustomEntry(canonicalChunkPy, chunk.text)
+                val shouldPinChars = (chunk.isLocked || isProtectedCustom) && isHan && syls.size == chunk.text.length
+                if (isProtectedCustom && !shouldPinChars) {
+                    return null
+                }
                 var cursor = chunk.rawRange.first
                 for ((si, syl) in syls.withIndex()) {
                     val zrm = store.syllableToZrmCode(syl) ?: return null
-                    val pin = if (isLockedHan && syls.size == chunk.text.length) {
-                        chunk.text[si].toString()
-                    } else ""
+                    val pin = if (shouldPinChars) chunk.text[si].toString() else ""
                     out.add(
                         AlignedSyllable(
                             zrmCode = zrm,
                             fullPinyin = syl,
                             rawText = syl,
                             rawRange = cursor until (cursor + syl.length),
-                            lockedChar = pin
+                            lockedChar = pin,
+                            isUserLocked = chunk.isLocked,
+                            protectedSpanLen = if (isProtectedCustom && si == 0) syls.size else 0
                         )
                     )
                     cursor += syl.length
@@ -473,21 +556,25 @@ class NovaSentenceEngine(
         val result = ArrayList<Chunk>()
         var i = 0
         while (i < n) {
-            // 若当前位置为已锁定字符，合并连续已锁定段
-            val isLocked = aligned[i].lockedChar.isNotEmpty()
+            // 若当前位置为已锁定字符或受保护的导入/自添加词条，保持其词块边界
+            val isUserLocked = aligned[i].isUserLocked && aligned[i].lockedChar.isNotEmpty()
+            val protectedLen = aligned[i].protectedSpanLen
+            val isProtected = aligned[i].lockedChar.isNotEmpty()
             var spanLen = 1
 
-            if (isLocked) {
-                while (i + spanLen < n && spanLen < 4 && aligned[i + spanLen].lockedChar.isNotEmpty()) {
+            if (protectedLen >= 2 && i + protectedLen <= n) {
+                spanLen = protectedLen
+            } else if (isUserLocked) {
+                while (i + spanLen < n && spanLen < 4 && aligned[i + spanLen].isUserLocked && aligned[i + spanLen].lockedChar.isNotEmpty()) {
                     val candidateWord = topSentence.substring(i, i + spanLen + 1)
                     val pyKey = (i until i + spanLen + 1).joinToString(" ") { aligned[it].fullPinyin }
                     if (store.lookupExact(pyKey).any { it.word == candidateWord }) {
                         spanLen++
                     } else break
                 }
-            } else {
-                // 最长合法词库词匹配（2..4 字），保证自然可读词块（如「这对」「使用」「体验」「来说」「简直」「极其」「糟糕」）
-                val maxTry = minOf(4, n - i)
+            } else if (!isProtected) {
+                // 最长合法词库词匹配（2..maxWordLen 字），保证自然可读词块与导入长词不被拆散
+                val maxTry = minOf(maxOf(4, store.maxCustomSyllables), n - i)
                 for (len in maxTry downTo 2) {
                     if ((i until i + len).any { aligned[it].lockedChar.isNotEmpty() }) continue
                     val word = topSentence.substring(i, i + len)
@@ -518,7 +605,7 @@ class NovaSentenceEngine(
             // 抗抖动滞回（Anti-Oscillation Hysteresis）：
             // 对已经位于句中较靠前位置（距句尾 >= 2 字）且此前已经过神经精排的词块，
             // 若原展示词仍在 Beam 候选内且新词概率优势不足 18%，优先保持句意稳定不来回翻跳！
-            if (!isLocked && end <= n - 2) {
+            if (!isProtected && end <= n - 2) {
                 val hasFullPrev = (i until end).all { prevNeuralChars[it] != null }
                 if (hasFullPrev) {
                     val prevSlice = buildString(spanLen) {
@@ -537,7 +624,8 @@ class NovaSentenceEngine(
             val stage1Slice = if (stage1Text.length == n) stage1Text.substring(i, end) else null
             val rewrittenByNeural = stage1Slice != null && stage1Slice != word
             val confidence = when {
-                isLocked -> ChunkConfidence.LOCKED
+                isUserLocked -> ChunkConfidence.LOCKED
+                protectedLen >= 1 || isProtected -> ChunkConfidence.HIGH_CONFIDENCE
                 agreeShare < 0.38 -> ChunkConfidence.LOW_CONFIDENCE
                 rewrittenByNeural -> ChunkConfidence.MODEL_REWRITTEN
                 else -> ChunkConfidence.HIGH_CONFIDENCE
@@ -575,7 +663,7 @@ class NovaSentenceEngine(
                     rawPinyin = rawPiece,
                     rawRange = rawRange,
                     confidence = confidence,
-                    isLocked = isLocked,
+                    isLocked = isUserLocked,
                     candidates = cands,
                     decodeGeneration = gen,
                     isNeuralRefined = true
@@ -803,6 +891,9 @@ class NovaSentenceEngine(
         options: EngineOptions
     ) {
         if (chunks.isEmpty()) return
+        if (chunks.size == 1 && store.hasCustomPhraseCode(chunks[0].rawPinyin.filter { it != '\'' })) {
+            return
+        }
         for (i in chunks.indices) {
             val c = chunks[i]
             if (c.text.length in 1..4) {
@@ -950,7 +1041,8 @@ class NovaSentenceEngine(
             val lm = lmScores[k]
             if (lm < -1e8f) continue
             val priorDelta = (beam.score - stage1TopScore) * 0.008f
-            val combined = lm + priorDelta
+            val customBonus = beamProtectedCustomBonus(beam)
+            val combined = lm + priorDelta + customBonus
             if (combined > bestCombined) {
                 secondCombined = bestCombined
                 bestCombined = combined
@@ -964,6 +1056,19 @@ class NovaSentenceEngine(
         val rewritten = bestIdx != 0
         val margin = if (secondCombined > -1e8f) (bestCombined - secondCombined) else 10f
         return Triple(winner, rewritten, margin)
+    }
+
+    private fun beamProtectedCustomBonus(end: BeamState): Float {
+        var bonus = 0f
+        var cur: BeamState? = end
+        while (cur?.edge != null) {
+            val e = cur.edge!!
+            if (store.isProtectedCustomEntry(e.canonicalKey, e.word)) {
+                bonus += 4.0f
+            }
+            cur = cur.prevState
+        }
+        return bonus
     }
 
     private fun beamToSentence(end: BeamState): String {
@@ -1044,7 +1149,8 @@ class NovaSentenceEngine(
                 }
             }
 
-            val pathSyllables = ArrayList<String>(4)
+            val maxWordDepth = maxOf(4, store.maxCustomSyllables)
+            val pathSyllables = ArrayList<String>(maxWordDepth)
             fun dfs(pos: Int, depth: Int) {
                 if (depth > 0) {
                     val pyKey = pathSyllables.joinToString(" ")
@@ -1057,7 +1163,7 @@ class NovaSentenceEngine(
                             1 -> 0
                             2 -> 16
                             3 -> 24
-                            else -> 32
+                            else -> 32 + (depth - 4) * 6
                         }
                         for (k in 0 until minOf(expandLimit, entries.size)) {
                             val e = entries[k]
@@ -1077,13 +1183,17 @@ class NovaSentenceEngine(
                         }
                     }
                 }
-                if (depth >= 4 || pos >= n) return
+                if (depth >= maxWordDepth || pos >= n) return
                 var nextPos = pos
                 while (nextPos < n && segment[nextPos] == '\'') nextPos++
                 if (nextPos >= n) return
 
                 val spans = syllableSpans[nextPos]
-                val branchCap = if (depth == 0) 3 else 2
+                val branchCap = when {
+                    depth == 0 -> 3
+                    depth < 4 -> 2
+                    else -> 1
+                }
                 for (b in 0 until minOf(branchCap, spans.size)) {
                     val (endIdx, syl) = spans[b]
                     pathSyllables.add(syl)
@@ -1182,7 +1292,7 @@ class NovaSentenceEngine(
             if (beams[i].isEmpty()) continue
             val outgoingEdges = ArrayList<LatticeEdge>(24)
 
-            val maxSpan = minOf(4, m - i)
+            val maxSpan = minOf(maxOf(4, store.maxCustomSyllables), m - i)
             for (span in 1..maxSpan) {
                 val subNodes = nodes.subList(i, i + span)
                 val rawRange = subNodes.first().rawRange.first..subNodes.last().rawRange.last
