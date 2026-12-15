@@ -8,7 +8,7 @@
   - 内置基础模型 **Nova-1（GPT-2，111 MB）** + `charmap.tsv` 字符级前缀树增量 KV-Cache Beam Search，离线即可获得高精度中文整句输出；
   - 支持在设置中按需下载官方 **Nova-1 Lite（63 MB）**、**Nova-1 Large（Qwen3，290 MB）**、**Nova-1 Ultra（Qwen3，880 MB）** `.novaplugin` 模型包（支持存储/内存准入检查、单遍真流式解压与 SHA-256 校验）；
   - 搭配 191k 万象+Nova 词库、35k Bigram 与本地持久化词库自学习；
-  - **神经网络前缀稳定器 + 抗抖动滞回**：连续打字或退格时牢牢稳定前文已精排词块，杜绝新打字时句子闪回未优化版本或两句意来回波动。
+  - **与电脑端一致的 2 音节记忆窗口 + 抗抖动滞回**：连续打字时只固定距句尾至少 2 个音节的已精排前文，最后 2 个音节仍允许 Stage-1/Stage-2 重新切分；退格或选词后完整重解，避免早期切分错误被永久冻结。
 - **44dp 单行「待输出区」与原地变形纠错**
   - 顶部动态展开 22dp 原始拼音/双拼编码条 + 44dp 固定高度单行待输出/选词/原位改拼音原地变形切换；
   - 四态语义词块（高把握 / 模型改写 / 低把握存疑 / 手动锁定）+ 长句左侧溢出存疑跳转；
@@ -46,6 +46,16 @@ chmod +x scripts/prepare_deps.sh
 - JDK 17 或 21
 - Android SDK 35（Build-Tools `35.0.0`）
 - Android NDK `27.x` + CMake `3.22.1`
+
+可选：在主机上直接回放 Android 的 Kotlin 解码栈 + 原生 `TreeLM`（不依赖真机，用于和电脑端对比准确率与耗时）：
+
+```bash
+./scripts/build_host_benchmark.sh
+# 使用脚本输出的 NOVA_HOST_LIB 路径运行
+NOVA_HOST_LIB=/path/to/libnova_host_jni.so ./gradlew testDebugUnitTest \
+  --tests 'com.novaime.android.HostNeuralBenchmarkTest'
+```
+该测试默认会被跳过，只有设置 `NOVA_HOST_LIB` 并准备好内置 `gpt2.gguf` 时才启用。
 
 ## 致谢与许可
 

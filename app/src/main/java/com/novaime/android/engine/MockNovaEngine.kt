@@ -656,7 +656,7 @@ class MockNovaEngine : NovaEngineBridge {
             val maxLen = minOf(14, segment.length - idx)
             for (len in maxLen downTo 2) {
                 val sub = segment.substring(idx, idx + len)
-                if (lookupCandidates(sub, options.fuzzyPinyin).isNotEmpty()) {
+                if (lookupCandidates(sub).isNotEmpty()) {
                     matchedKey = sub
                     break
                 }
@@ -684,7 +684,7 @@ class MockNovaEngine : NovaEngineBridge {
         gen: Long,
         preferModelRewritten: Boolean
     ): Chunk {
-        val cands = lookupCandidates(pinyin, options.fuzzyPinyin)
+        val cands = lookupCandidates(pinyin)
         if (cands.isNotEmpty()) {
             val confidence = when {
                 preferModelRewritten -> ChunkConfidence.MODEL_REWRITTEN
@@ -718,34 +718,8 @@ class MockNovaEngine : NovaEngineBridge {
         )
     }
 
-    private fun lookupCandidates(pinyin: String, fuzzy: Boolean): List<String> {
-        val direct = PHRASE_DICT[pinyin] ?: SYLLABLE_DICT[pinyin]
-        if (!fuzzy) return direct ?: emptyList()
-
-        val result = LinkedHashSet<String>()
-        direct?.let { result.addAll(it) }
-        for (variant in fuzzyVariants(pinyin)) {
-            PHRASE_DICT[variant]?.let { result.addAll(it) }
-            SYLLABLE_DICT[variant]?.let { result.addAll(it) }
-        }
-        return result.toList().take(8)
-    }
-
-    private fun fuzzyVariants(py: String): List<String> {
-        val out = mutableListOf<String>()
-        val pairs = listOf(
-            "zh" to "z", "ch" to "c", "sh" to "s",
-            "ang" to "an", "eng" to "en", "ing" to "in"
-        )
-        for ((a, b) in pairs) {
-            if (py.startsWith(a)) out.add(b + py.removePrefix(a))
-            if (py.startsWith(b) && !py.startsWith(a)) out.add(a + py.removePrefix(b))
-            if (py.endsWith(a)) out.add(py.removeSuffix(a) + b)
-            if (py.endsWith(b) && !py.endsWith(a)) out.add(py.removeSuffix(b) + a)
-        }
-        if (py.startsWith("n")) out.add("l" + py.substring(1))
-        if (py.startsWith("l")) out.add("n" + py.substring(1))
-        return out
+    private fun lookupCandidates(pinyin: String): List<String> {
+        return (PHRASE_DICT[pinyin] ?: SYLLABLE_DICT[pinyin]) ?: emptyList()
     }
 
     private fun splitIntoSyllables(pinyin: String): List<String> {

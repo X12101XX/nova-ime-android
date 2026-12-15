@@ -19,8 +19,7 @@ enum class BoundaryDirection {
  */
 data class EngineOptions(
     val pinyinScheme: PinyinScheme = PinyinScheme.FULL_PINYIN,
-    val fuzzyPinyin: Boolean = false,
-    /** 光标前已有上下文（供未来 nova-lm KV-cache 上下文窗口使用）。 */
+    /** 光标前已有上下文（供 nova-lm KV-cache 上下文窗口使用）。 */
     val contextBeforeCursor: String = ""
 )
 

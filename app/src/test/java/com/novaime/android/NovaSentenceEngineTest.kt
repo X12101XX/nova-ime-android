@@ -249,7 +249,7 @@ class NovaSentenceEngineTest {
     }
 
     @Test
-    fun neuralPrefixStabilizerPreventsStage1RegressionOnNextKeystroke() {
+    fun neuralPrefixMemoryKeepsSettledPrefixAndReopensLastTwoSyllables() {
         val zrm = EngineOptions(pinyinScheme = PinyinScheme.ZRM_SHUANGPIN)
         val fakeBeamLm = object : NeuralSentenceReranker {
             override val isReady: Boolean = true
@@ -276,14 +276,19 @@ class NovaSentenceEngineTest {
         assertTrue(refined.chunks.all { it.isNeuralRefined })
 
         // 2. 用户紧接着敲下一个新键 'd'（准备打下一个词）：
-        // 同步 Stage-1 必须稳固保留前面已经被模型优化过的「有线医治」，绝不能闪回粗糙的 Stage-1 句意！
+        // 与电脑端 display_memory=2 一致，距句尾至少 2 个音节的「有线」保持稳定，
+        // 最后 2 个音节允许 Stage-1 重新切分（因此这里可以变成「有线移植的」，不再永远冻结错误切分）
         val nextKey = engine.decodeSentence("ybxmyivid", refined.chunks, zrm)
         val nextText = nextKey.chunks.joinToString("") { it.text }
-        assertTrue("Expected prefix '有线医治' to stay stable, got: $nextText", nextText.startsWith("有线医治"))
+        assertTrue("Expected settled prefix '有线' to stay stable, got: $nextText", nextText.startsWith("有线"))
 
-        // 3. 退格删回完整音节边界时，同样稳定保留「有线医治」
+        // 3. 退格后不属于「继续末尾输入」，按电脑端规则不接受旧记忆，必须完整重解
         val afterBack = engine.decodeSentence("ybxmyivi", nextKey.chunks, zrm)
-        assertEquals("有线医治", afterBack.chunks.joinToString("") { it.text })
+        val fresh = engine.decodeSentence("ybxmyivi", emptyList(), zrm)
+        assertEquals(
+            fresh.chunks.joinToString("") { it.text },
+            afterBack.chunks.joinToString("") { it.text }
+        )
     }
 
     @Test
@@ -329,11 +334,75 @@ class NovaSentenceEngineTest {
         // 抗抖动滞回生效：句首已稳固的「有线医治」不应因为 0.12 logp 的微弱噪声翻跳回「优先移植」！
         assertTrue("Expected anti-oscillation to keep '有线医治', got: $finalSentence", finalSentence.startsWith("有线医治"))
 
-        // 顺带验证：若末尾误敲非法/半截双拼码（如 hx），refineWithNeuralLm 必须安全返回 null 而不拿 Stage-1 覆盖已精排前文！
+        // 顺带验证：若末尾误敲非法/半截双拼码（如 hx），refineWithNeuralLm 必须安全返回 null
         val sInvalid = engine.decodeSentence("ybxmyividehx", r1.chunks, zrm)
-        assertTrue(sInvalid.chunks.joinToString("") { it.text }.startsWith("有线医治"))
         val rInvalid = engine.refineWithNeuralLm(sInvalid.rawInput, sInvalid.chunks, zrm)
         assertEquals(null, rInvalid)
+    }
+
+    @Test
+    fun stage2UsesDecoderChosenSyllableSegmentationForAmbiguousFullPinyin() {
+        val opts = EngineOptions(PinyinScheme.FULL_PINYIN)
+        val stage1 = engine.decodeSentence("congxian", emptyList(), opts)
+        assertEquals("从西安", stage1.chunks.joinToString("") { it.text })
+        assertTrue(
+            "Expected canonical segmentation 'cong xi an', got ${stage1.chunks.map { it.canonicalPinyin }}",
+            stage1.chunks.any { it.canonicalPinyin == "cong xi an" }
+        )
+
+        val capturedCodes = ArrayList<List<String>>()
+        val fakeBeam = object : NeuralSentenceReranker {
+            override val isReady: Boolean = true
+            override val activeModelName: String = "FakeSegmentationBeam"
+            override fun beamDecode(
+                contextBefore: String,
+                zrmCodes: List<String>,
+                lockedChars: List<String>,
+                beamWidth: Int
+            ): List<NeuralBeamHypothesis> {
+                capturedCodes.add(zrmCodes)
+                return listOf(NeuralBeamHypothesis("从西安", -1.0f))
+            }
+
+            override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray? = null
+        }
+        val localEngine = NovaSentenceEngine(store, fakeBeam)
+        val refined = localEngine.refineWithNeuralLm(stage1.rawInput, stage1.chunks, opts)
+        assertTrue("Stage-2 did not invoke the neural beam", refined != null)
+        // 贪心最长匹配会把 congxian 重新切成 cong + xian（2 音节），丢掉「从西安」的 xi + an。
+        assertEquals(listOf("cs", "xi", "an"), capturedCodes.single())
+        assertEquals("从西安", refined!!.chunks.joinToString("") { it.text })
+    }
+
+    @Test
+    fun incrementalTypingCanCorrectAnEarlierWrongSegmentation() {
+        var stage1Sentence = ""
+        val identityBeam = object : NeuralSentenceReranker {
+            override val isReady: Boolean = true
+            override val activeModelName: String = "IdentityBeam"
+            override fun beamDecode(
+                contextBefore: String,
+                zrmCodes: List<String>,
+                lockedChars: List<String>,
+                beamWidth: Int
+            ): List<NeuralBeamHypothesis> = listOf(NeuralBeamHypothesis(stage1Sentence, -1.0f))
+
+            override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray? = null
+        }
+        val localEngine = NovaSentenceEngine(store, identityBeam)
+        var chunks = emptyList<com.novaime.android.model.Chunk>()
+        var raw = ""
+        for (ch in "wodediannao") {
+            raw += ch
+            val opts = EngineOptions(PinyinScheme.FULL_PINYIN)
+            val decoded = localEngine.decodeSentence(raw, chunks, opts)
+            stage1Sentence = decoded.chunks.joinToString("") { it.text }
+            val refined = localEngine.refineWithNeuralLm(raw, decoded.chunks, opts) ?: decoded
+            chunks = refined.chunks
+        }
+        // 旧版会永久冻结早期错误切分「我的地」，导致后面即使敲到 diannao 也只能得到
+        // 「我的地安闹」；display_memory=2 的窗口允许最后两个音节被重新切分。
+        assertEquals("我的电脑", chunks.joinToString("") { it.text })
     }
 
     @Test

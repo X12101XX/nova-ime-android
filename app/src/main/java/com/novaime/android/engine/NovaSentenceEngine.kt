@@ -21,6 +21,11 @@ class NovaSentenceEngine(
     private val neuralReranker: NeuralSentenceReranker? = null
 ) : NovaEngineBridge {
 
+    private companion object {
+        /** 连续输入时保留不变的旧音节数，与电脑端 `nova_lm/display_memory` 默认值一致。 */
+        const val NEURAL_MEMORY_SYLLABLES = 2
+    }
+
     override val engineName: String
         get() = when {
             neuralReranker?.isReady == true -> "${neuralReranker.activeModelName} + ${store.entryCount / 1000}k 词库"
@@ -185,33 +190,38 @@ class NovaSentenceEngine(
             if (gapStart >= gapEnd) return
             var pos = gapStart
 
-            // 神经网络前缀稳定器：在当前未锁定间隙内保留已由 Stage-2 优化过的稳定词块，
-            // 仅对尾部新增/可延长的音节运行 Stage-1 极速续写，杜绝句意来回闪回。
-            for ((idx, prevChunk) in gapPrevChunks.withIndex()) {
-                if (!prevChunk.isNeuralRefined) break
-                val len = prevChunk.rawPinyin.length
-                val chunkEnd = pos + len
-                if (len <= 0 || chunkEnd > gapEnd) break
-                if (clean.substring(pos, chunkEnd) != prevChunk.rawPinyin) break
-
-                val isLastInGap = idx == gapPrevChunks.lastIndex
-                val canPreserve = if (!isLastInGap || chunkEnd == gapEnd) {
-                    true
-                } else if (!isTrailingGap) {
-                    true
-                } else {
-                    !canCharExtendLastSyllable(prevChunk.rawPinyin, clean[chunkEnd], options.pinyinScheme)
+            // 对齐电脑端 display_memory（默认 2 个音节）：连续输入时只固定「距句尾至少 2 个音节」
+            // 的已精排词块，最后 2 个音节始终交给 Stage-1 重新切分。
+            // 旧版把除最后一个词块以外的所有精排词块都冻结，像「我的地」这样的错误切分一旦出现，
+            // 后文即使能组成「我的电脑」也永远无法纠正；同时还会挡住模型对边界歧义的修复。
+            val prevRawLen = gapPrevChunks.sumOf { it.rawPinyin.length }
+            val appendingAtTail = isTrailingGap && gapEnd - gapStart >= prevRawLen
+            val totalPrevSyllables = gapPrevChunks.sumOf { chunkSyllableCount(it, options.pinyinScheme) }
+            val freezeBudget = when {
+                !isTrailingGap -> totalPrevSyllables
+                appendingAtTail -> (totalPrevSyllables - NEURAL_MEMORY_SYLLABLES).coerceAtLeast(0)
+                else -> 0
+            }
+            var frozenSyllables = 0
+            if (freezeBudget > 0) {
+                for (prevChunk in gapPrevChunks) {
+                    if (!prevChunk.isNeuralRefined) break
+                    val count = chunkSyllableCount(prevChunk, options.pinyinScheme)
+                    if (frozenSyllables + count > freezeBudget) break
+                    val len = prevChunk.rawPinyin.length
+                    val chunkEnd = pos + len
+                    if (len <= 0 || chunkEnd > gapEnd) break
+                    if (clean.substring(pos, chunkEnd) != prevChunk.rawPinyin) break
+                    combined.add(prevChunk.copy(rawRange = pos until chunkEnd))
+                    pos = chunkEnd
+                    frozenSyllables += count
                 }
-                if (!canPreserve) break
-
-                combined.add(prevChunk.copy(rawRange = pos until chunkEnd))
-                pos = chunkEnd
             }
 
             if (pos < gapEnd) {
                 val tailSeg = clean.substring(pos, gapEnd)
                 val prefixText = combined.joinToString("") { it.text }
-                val fullCtx = (options.contextBeforeCursor + prefixText).takeLast(24)
+                val fullCtx = (options.contextBeforeCursor + prefixText).takeLast(30)
                 val leftWord = combined.lastOrNull()?.text ?: extractLastWordFromContext(options.contextBeforeCursor)
                 combined.addAll(
                     decodeSegment(
@@ -245,25 +255,6 @@ class NovaSentenceEngine(
 
         val finalized = attachBoundaryFlags(combined, options.pinyinScheme)
         return DecodeResult(rawInput = clean, chunks = finalized, redecodedFromIndex = null)
-    }
-
-    /**
-     * 判断新敲入的单个字母 `nextChar` 是否有可能延长前一个词块的最后一个音节。
-     * - 双拼下若前词块编码为偶数位，则音节已严格闭合，新字母必然开启新音节（返回 false）。
-     * - 全拼下仅当「末音节 + nextChar」仍是合法拼音音节前缀时才返回 true（如 `sha` + `n`、`shan` + `g`）。
-     */
-    private fun canCharExtendLastSyllable(
-        chunkRaw: String,
-        nextChar: Char,
-        scheme: PinyinScheme
-    ): Boolean {
-        if (chunkRaw.isEmpty() || nextChar == '\'') return false
-        if (scheme.isShuangpin) {
-            return chunkRaw.length % 2 != 0
-        }
-        val syls = splitQuanpinRaw(chunkRaw)
-        val lastSyl = syls.lastOrNull() ?: return true
-        return store.isSyllablePrefix(lastSyl + nextChar)
     }
 
     /**
@@ -755,9 +746,18 @@ class NovaSentenceEngine(
                     )
                 }
             } else {
-                val syls = splitQuanpinRaw(raw)
-                if (syls.isEmpty() || syls.any { !store.isValidSyllable(it) }) return null
-                val canonicalSyls = syls.map { store.canonicalizeSyllable(it) }
+                val hinted = splitQuanpinByCanonical(raw, chunk.canonicalPinyin)
+                val syls: List<String>
+                val canonicalSyls: List<String>
+                if (hinted != null && hinted.second.all { store.isValidSyllable(it) }) {
+                    syls = hinted.first
+                    canonicalSyls = hinted.second
+                } else {
+                    val greedy = splitQuanpinRaw(raw)
+                    if (greedy.isEmpty() || greedy.any { !store.isValidSyllable(it) }) return null
+                    syls = greedy
+                    canonicalSyls = greedy.map { store.canonicalizeSyllable(it) }
+                }
                 val canonicalChunkPy = canonicalSyls.joinToString(" ")
                 val isProtectedCustom = !chunk.isLocked && store.isProtectedCustomEntry(canonicalChunkPy, chunk.text)
                 val shouldPinChars = (chunk.isLocked || isProtectedCustom) && isHan && syls.size == chunk.text.length
@@ -878,7 +878,7 @@ class NovaSentenceEngine(
                 .forEach { (altWord, prob) ->
                     pushCand(altWord, (prob * 100).toInt().coerceIn(5, 95))
                 }
-            lookupWithOptionalFuzzy(canonicalKey, options.fuzzyPinyin).forEach { entry ->
+            store.lookupExact(canonicalKey).forEach { entry ->
                 pushCand(entry.word, (75 - cands.size * 3).coerceAtLeast(8))
             }
             // 追加首音节高频单字（支持从词块直接改首字）
@@ -898,7 +898,8 @@ class NovaSentenceEngine(
                     isLocked = isUserLocked,
                     candidates = cands,
                     decodeGeneration = gen,
-                    isNeuralRefined = true
+                    isNeuralRefined = true,
+                    canonicalPinyin = canonicalKey
                 )
             )
             i = end
@@ -1387,7 +1388,7 @@ class NovaSentenceEngine(
             fun dfs(pos: Int, depth: Int) {
                 if (depth > 0) {
                     val pyKey = pathSyllables.joinToString(" ")
-                    val entries = lookupWithOptionalFuzzy(pyKey, options.fuzzyPinyin)
+                    val entries = store.lookupExact(pyKey)
                     if (entries.isNotEmpty()) {
                         val rawPiece = segment.substring(i, pos)
                         val expandLimit = if (depth == 1) 4 else 3
@@ -1564,7 +1565,7 @@ class NovaSentenceEngine(
                 val syllableKeys = buildSyllableKeyCombinations(subNodes)
                 val mergedEntries = LinkedHashMap<String, LexiconEntry>()
                 for (pyKey in syllableKeys) {
-                    val found = lookupWithOptionalFuzzy(pyKey, options.fuzzyPinyin)
+                    val found = store.lookupExact(pyKey)
                     for (e in found) {
                         val existing = mergedEntries[e.word]
                         if (existing == null || e.logScore > existing.logScore) {
@@ -1683,7 +1684,8 @@ class NovaSentenceEngine(
                 confidence = confidence,
                 isLocked = false,
                 candidates = candidateOptions,
-                decodeGeneration = gen
+                decodeGeneration = gen,
+                canonicalPinyin = edge.canonicalKey
             )
         }
     }
@@ -1743,7 +1745,7 @@ class NovaSentenceEngine(
         gen: Long
     ): Chunk {
         val spaceKey = toSpaceSeparatedPinyin(rawPinyin, options.pinyinScheme)
-        val exact = if (spaceKey != null) lookupWithOptionalFuzzy(spaceKey, options.fuzzyPinyin) else emptyList()
+        val exact = if (spaceKey != null) store.lookupExact(spaceKey) else emptyList()
         if (exact.isNotEmpty()) {
             val best = exact.maxByOrNull { it.logScore + store.bigramBoost(leftContextWord, it.word) } ?: exact.first()
             val edge = LatticeEdge(
@@ -1765,7 +1767,8 @@ class NovaSentenceEngine(
                 confidence = ChunkConfidence.MODEL_REWRITTEN,
                 isLocked = false,
                 candidates = buildRichCandidateList(edge, options),
-                decodeGeneration = gen
+                decodeGeneration = gen,
+                canonicalPinyin = spaceKey
             )
         }
 
@@ -1785,6 +1788,9 @@ class NovaSentenceEngine(
                 if (it.text != mergedText) add(it)
             }
         }
+        val mergedCanonical = subChunks
+            .takeIf { list -> list.isNotEmpty() && list.all { !it.canonicalPinyin.isNullOrBlank() } }
+            ?.joinToString(" ") { it.canonicalPinyin!! }
         return Chunk(
             id = "nv_fm_${rawRange.first}_${rawPinyin}_$gen",
             text = mergedText,
@@ -1793,61 +1799,14 @@ class NovaSentenceEngine(
             confidence = ChunkConfidence.MODEL_REWRITTEN,
             isLocked = false,
             candidates = mergedCands,
-            decodeGeneration = gen
+            decodeGeneration = gen,
+            canonicalPinyin = mergedCanonical
         )
     }
 
     // -------------------------------------------------------------------------
     // 辅助函数
     // -------------------------------------------------------------------------
-
-    private fun lookupWithOptionalFuzzy(pyKey: String, fuzzy: Boolean): List<LexiconEntry> {
-        val direct = store.lookupExact(pyKey)
-        if (!fuzzy) return direct
-
-        val merged = LinkedHashMap<String, LexiconEntry>()
-        for (e in direct) merged[e.word] = e
-
-        val parts = pyKey.split(' ')
-        if (parts.size <= 2) {
-            for (variantKey in expandFuzzyKeys(parts)) {
-                if (variantKey == pyKey) continue
-                for (e in store.lookupExact(variantKey)) {
-                    val penalized = e.copy(logScore = e.logScore - 18)
-                    val cur = merged[e.word]
-                    if (cur == null || penalized.logScore > cur.logScore) {
-                        merged[e.word] = penalized
-                    }
-                }
-            }
-        }
-        return merged.values.sortedByDescending { it.logScore }
-    }
-
-    private fun expandFuzzyKeys(parts: List<String>): List<String> {
-        val perSylVariants = parts.map { syl ->
-            val v = LinkedHashSet<String>()
-            v.add(syl)
-            val pairs = listOf("zh" to "z", "ch" to "c", "sh" to "s", "ang" to "an", "eng" to "en", "ing" to "in")
-            for ((a, b) in pairs) {
-                if (syl.startsWith(a)) v.add(b + syl.removePrefix(a))
-                if (syl.startsWith(b) && !syl.startsWith(a)) v.add(a + syl.removePrefix(b))
-                if (syl.endsWith(a)) v.add(syl.removeSuffix(a) + b)
-                if (syl.endsWith(b) && !syl.endsWith(a)) v.add(syl.removeSuffix(b) + a)
-            }
-            if (syl.startsWith("n")) v.add("l" + syl.substring(1))
-            if (syl.startsWith("l")) v.add("n" + syl.substring(1))
-            v.toList()
-        }
-        if (perSylVariants.size == 1) return perSylVariants[0]
-        val out = ArrayList<String>(8)
-        for (a in perSylVariants[0].take(3)) {
-            for (b in perSylVariants[1].take(3)) {
-                out.add("$a $b")
-            }
-        }
-        return out
-    }
 
     private fun lookupPrefixSyllableHint(segment: String, pos: Int): List<LexiconEntry>? {
         val ch = segment[pos]
@@ -1952,6 +1911,29 @@ class NovaSentenceEngine(
         return out
     }
 
+    /**
+     * 按解码器记录下来的规范切分把原始字母流还原成逐音节片段。
+     * 只接受与记录完全一致的切分，避免用贪心最长匹配重新解释 `xian`、`fangan` 这类歧义串。
+     *
+     * @return 返回 `(原始音节片段, 规范音节)`；记录缺失或与原始字母不匹配时返回 null。
+     */
+    private fun splitQuanpinByCanonical(
+        raw: String,
+        canonicalPinyin: String?
+    ): Pair<List<String>, List<String>>? {
+        val canonical = canonicalPinyin?.trim()?.split(' ')?.filter { it.isNotEmpty() } ?: return null
+        if (canonical.isEmpty() || canonical.sumOf { it.length } != raw.length) return null
+        val rawSyllables = ArrayList<String>(canonical.size)
+        var cursor = 0
+        for (syllable in canonical) {
+            val piece = raw.substring(cursor, cursor + syllable.length)
+            if (store.canonicalizeSyllable(piece) != syllable) return null
+            rawSyllables.add(piece)
+            cursor += syllable.length
+        }
+        return rawSyllables to canonical
+    }
+
     private fun attachBoundaryFlags(chunks: List<Chunk>, scheme: PinyinScheme): List<Chunk> {
         return chunks.mapIndexed { idx, chunk ->
             val canMergeLeft = idx > 0 && !chunks[idx - 1].isLocked
@@ -1966,6 +1948,18 @@ class NovaSentenceEngine(
             val r = offset until (offset + c.rawPinyin.length)
             offset += c.rawPinyin.length
             c.copy(rawRange = r)
+        }
+    }
+
+    private fun chunkSyllableCount(chunk: Chunk, scheme: PinyinScheme): Int {
+        chunk.canonicalPinyin?.takeIf { it.isNotBlank() }?.let { return it.count { ch -> ch == ' ' } + 1 }
+        if (chunk.text.isNotEmpty() && chunk.text.all { it.code in 0x4E00..0x9FFF }) {
+            return chunk.text.length
+        }
+        return if (scheme.isShuangpin) {
+            ((chunk.rawPinyin.length + 1) / 2).coerceAtLeast(1)
+        } else {
+            splitQuanpinRaw(chunk.rawPinyin).size.coerceAtLeast(1)
         }
     }
 

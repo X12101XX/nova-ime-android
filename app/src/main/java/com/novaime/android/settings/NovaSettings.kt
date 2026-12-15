@@ -64,7 +64,6 @@ data class NovaSettings(
     // 语言与输入方案
     val pinyinScheme: PinyinScheme = PinyinScheme.FULL_PINYIN,
     val showShuangpinHints: Boolean = false,
-    val fuzzyPinyin: Boolean = false,
     val autoSpaceAfterEnglish: Boolean = true,
     val doubleSpacePeriod: Boolean = false,
     val autoCapitalizeEnglish: Boolean = true,
@@ -174,7 +173,6 @@ class NovaSettingsRepository private constructor(context: Context) {
                 ?.let { runCatching { PinyinScheme.valueOf(it) }.getOrNull() }
                 ?: PinyinScheme.FULL_PINYIN,
             showShuangpinHints = prefs.getBoolean("show_shuangpin_hints", false),
-            fuzzyPinyin = prefs.getBoolean("fuzzy_pinyin", false),
             autoSpaceAfterEnglish = prefs.getBoolean("auto_space_after_english", true),
             doubleSpacePeriod = prefs.getBoolean("double_space_period", false),
             autoCapitalizeEnglish = prefs.getBoolean("auto_capitalize_english", true),
@@ -229,7 +227,6 @@ class NovaSettingsRepository private constructor(context: Context) {
         prefs.edit()
             .putString("pinyin_scheme", s.pinyinScheme.name)
             .putBoolean("show_shuangpin_hints", s.showShuangpinHints)
-            .putBoolean("fuzzy_pinyin", s.fuzzyPinyin)
             .putBoolean("auto_space_after_english", s.autoSpaceAfterEnglish)
             .putBoolean("double_space_period", s.doubleSpacePeriod)
             .putBoolean("auto_capitalize_english", s.autoCapitalizeEnglish)

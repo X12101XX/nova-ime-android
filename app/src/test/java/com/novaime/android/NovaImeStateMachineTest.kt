@@ -1,6 +1,9 @@
 package com.novaime.android
 
+import com.novaime.android.engine.DecodeResult
+import com.novaime.android.engine.EngineOptions
 import com.novaime.android.engine.MockNovaEngine
+import com.novaime.android.engine.NovaEngineBridge
 import com.novaime.android.model.Chunk
 import com.novaime.android.model.ImeActionType
 import com.novaime.android.model.ScrollDirective
@@ -39,6 +42,76 @@ class NovaImeStateMachineTest {
         override fun moveCursorBy(deltaChars: Int) = Unit
         override fun performEditorAction(action: ImeActionType) = Unit
         override fun requestHideKeyboard() = Unit
+    }
+
+    /** 模拟 Android 宿主：getTextBeforeCursor() 会把当前 composing 一起返回。 */
+    private class PreeditIncludingHostPort : ImeHostPort {
+        var committedPrefix: String = "我们昨天"
+        private var composing: String = ""
+        var textBeforeCursorReads: Int = 0
+        val committed = mutableListOf<String>()
+
+        override fun setComposingChunks(chunks: List<Chunk>, enableSpans: Boolean) {
+            composing = chunks.joinToString("") { it.text }
+        }
+
+        override fun clearComposing() {
+            composing = ""
+        }
+
+        override fun commitText(text: String) {
+            composing = ""
+            committed.add(text)
+            committedPrefix += text
+        }
+
+        override fun getTextBeforeCursor(maxChars: Int): String {
+            textBeforeCursorReads++
+            return (committedPrefix + composing).takeLast(maxChars)
+        }
+
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) = Unit
+        override fun moveCursorBy(deltaChars: Int) = Unit
+        override fun performEditorAction(action: ImeActionType) = Unit
+        override fun requestHideKeyboard() = Unit
+    }
+
+    private class RecordingEngine(
+        private val delegate: NovaEngineBridge = MockNovaEngine()
+    ) : NovaEngineBridge by delegate {
+        val seenOptions = mutableListOf<EngineOptions>()
+
+        override fun decodeSentence(
+            rawInput: String,
+            previousChunks: List<Chunk>,
+            options: EngineOptions
+        ): DecodeResult {
+            seenOptions.add(options)
+            return delegate.decodeSentence(rawInput, previousChunks, options)
+        }
+    }
+
+    @Test
+    fun `context excludes current composing preedit and stays stable across keystrokes`() {
+        val host = PreeditIncludingHostPort()
+        val engine = RecordingEngine()
+        val sm = NovaImeStateMachine(engine, host, enableAsyncNeuralRefine = false)
+
+        sm.onLetterInput('n')
+        assertEquals("我们昨天", engine.seenOptions.last().contextBeforeCursor)
+        assertTrue(host.textBeforeCursorReads == 1)
+
+        // 宿主此时会返回「我们昨天」+ 已显示的 composing；引擎上下文必须仍然只是「我们昨天」
+        sm.onLetterInput('i')
+        assertEquals("我们昨天", engine.seenOptions.last().contextBeforeCursor)
+        assertEquals(1, host.textBeforeCursorReads)
+
+        // 上屏后开始新一轮组合，上下文应重新从宿主读取并包含刚上屏的内容
+        val committedText = sm.uiState.value.composedSentence
+        sm.onSpacePressed()
+        sm.onLetterInput('h')
+        assertEquals("我们昨天$committedText", engine.seenOptions.last().contextBeforeCursor)
+        assertEquals(2, host.textBeforeCursorReads)
     }
 
     @Test
