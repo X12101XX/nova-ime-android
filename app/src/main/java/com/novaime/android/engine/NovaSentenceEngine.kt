@@ -24,6 +24,10 @@ class NovaSentenceEngine(
     private companion object {
         /** 连续输入时保留不变的旧音节数，与电脑端 `nova_lm/display_memory` 默认值一致。 */
         const val NEURAL_MEMORY_SYLLABLES = 2
+        /** 普通字符/回退模型上文窗口，与桌面端 `nova_lm/context: 30` 一致。 */
+        const val DEFAULT_CONTEXT_CHARS = 30
+        /** 通用 BPE (`bpe_v3`) 上文窗口，与桌面端 `nova_lm.cc:prepare()` 一致。 */
+        const val BPE_V3_CONTEXT_CHARS = 180
     }
 
     override val engineName: String
@@ -31,6 +35,13 @@ class NovaSentenceEngine(
             neuralReranker?.isReady == true -> "${neuralReranker.activeModelName} + ${store.entryCount / 1000}k 词库"
             store.isLoaded -> "Nova Viterbi (${store.entryCount / 1000}k 词库 · 神经网络预热中)"
             else -> "Nova 引擎初始化中…"
+        }
+
+    override val preferredContextChars: Int
+        get() = if (neuralReranker?.isReady == true && neuralReranker.isBpeV3) {
+            BPE_V3_CONTEXT_CHARS
+        } else {
+            DEFAULT_CONTEXT_CHARS
         }
 
     private val genCounter = AtomicLong(1L)
@@ -381,7 +392,9 @@ class NovaSentenceEngine(
         val zrmCodes = aligned.map { it.zrmCode }
         val lockedChars = aligned.map { it.lockedChar }
         val isBpeV3 = reranker.isBpeV3
-        val contextBefore = options.contextBeforeCursor.takeLast(if (isBpeV3) 180 else 30)
+        val contextBefore = options.contextBeforeCursor.takeLast(
+            if (isBpeV3) BPE_V3_CONTEXT_CHARS else DEFAULT_CONTEXT_CHARS
+        )
         val stage1Text = currentChunks.joinToString("") { it.text }
         val extraCandidates = collectStage1ExtraCandidates(
             cleanRaw = cleanRaw,

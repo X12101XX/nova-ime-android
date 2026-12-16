@@ -3,7 +3,11 @@ package com.novaime.android
 import com.novaime.android.engine.DecodeResult
 import com.novaime.android.engine.EngineOptions
 import com.novaime.android.engine.MockNovaEngine
+import com.novaime.android.engine.NeuralBeamHypothesis
+import com.novaime.android.engine.NeuralSentenceReranker
 import com.novaime.android.engine.NovaEngineBridge
+import com.novaime.android.engine.NovaLexiconStore
+import com.novaime.android.engine.NovaSentenceEngine
 import com.novaime.android.model.Chunk
 import com.novaime.android.model.ImeActionType
 import com.novaime.android.model.ScrollDirective
@@ -14,6 +18,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class NovaImeStateMachineTest {
 
@@ -112,6 +117,122 @@ class NovaImeStateMachineTest {
         sm.onLetterInput('h')
         assertEquals("我们昨天$committedText", engine.seenOptions.last().contextBeforeCursor)
         assertEquals(2, host.textBeforeCursorReads)
+    }
+
+    @Test
+    fun `state machine collects up to 180 committed chars for bpe_v3 and keeps 30 chars for char models`() {
+        val store = NovaLexiconStore.fromDirectory(File("src/main/assets"))
+        // 220 个已上屏字符（含超过 30 字边界前的关键线索）
+        val longCommitted = (1..22).joinToString("") { idx ->
+            "第${idx.toString().padStart(2, '0')}段讨论海报配色方案"
+        }
+        assertTrue(longCommitted.length > 180)
+        val expected180 = longCommitted.takeLast(180)
+        val expected30 = longCommitted.takeLast(30)
+
+        var lastRequestedMaxChars = 0
+        val host = object : ImeHostPort {
+            var committedPrefix: String = longCommitted
+            private var composing: String = ""
+            var reads: Int = 0
+
+            override fun setComposingChunks(chunks: List<Chunk>, enableSpans: Boolean) {
+                composing = chunks.joinToString("") { it.text }
+            }
+
+            override fun clearComposing() {
+                composing = ""
+            }
+
+            override fun commitText(text: String) {
+                composing = ""
+                committedPrefix += text
+            }
+
+            override fun getTextBeforeCursor(maxChars: Int): String {
+                reads++
+                lastRequestedMaxChars = maxChars
+                return (committedPrefix + composing).takeLast(maxChars)
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) = Unit
+            override fun moveCursorBy(deltaChars: Int) = Unit
+            override fun performEditorAction(action: ImeActionType) = Unit
+            override fun requestHideKeyboard() = Unit
+        }
+
+        // 1. bpe_v3 模型通过状态机打字：必须采集并缓存 180 字符上下文（且仅在本轮组合首键读取一次宿主）
+        val bpeCapturedCtx = mutableListOf<String>()
+        val fakeBpeReranker = object : NeuralSentenceReranker {
+            override val isReady: Boolean = true
+            override val activeModelName: String = "FakeQwen3Large"
+            override val isBpeV3: Boolean = true
+            override val handlesWordReadingPenalty: Boolean = true
+
+            override fun beamDecodeWithCandidates(
+                contextBefore: String,
+                zrmCodes: List<String>,
+                lockedChars: List<String>,
+                extraCandidates: List<String>,
+                beamWidth: Int
+            ): List<NeuralBeamHypothesis> {
+                bpeCapturedCtx.add(contextBefore)
+                return listOf(NeuralBeamHypothesis("检查背景", -3.0f))
+            }
+
+            override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray? = null
+        }
+        val bpeEngine = RecordingEngine(NovaSentenceEngine(store, fakeBpeReranker))
+        assertEquals(180, bpeEngine.preferredContextChars)
+
+        val bpeSm = NovaImeStateMachine(bpeEngine, host, enableAsyncNeuralRefine = false)
+        for (ch in "jianchabeijing") {
+            bpeSm.onLetterInput(ch)
+        }
+        assertEquals(1, host.reads)
+        assertTrue("Expected state machine to request >= 180 chars, got $lastRequestedMaxChars", lastRequestedMaxChars >= 180)
+        assertEquals(180, bpeEngine.seenOptions.last().contextBeforeCursor.length)
+        assertEquals(expected180, bpeEngine.seenOptions.last().contextBeforeCursor)
+        // 每一键缓存上下文严格稳定，不包含 composing 预编辑
+        assertTrue(bpeEngine.seenOptions.all { it.contextBeforeCursor == expected180 })
+
+        // 经状态机产出的 options 传给 Stage-2 refineWithNeuralLm，bpe_v3 完整拿到 180 字符
+        val refined = bpeEngine.refineWithNeuralLm(
+            bpeSm.uiState.value.rawInput,
+            bpeSm.uiState.value.chunks,
+            bpeEngine.seenOptions.last()
+        )
+        assertEquals(listOf(expected180), bpeCapturedCtx)
+        assertEquals("检查背景", refined?.chunks?.joinToString("") { it.text })
+
+        // 上屏后新一轮组合自动滑动 180 字窗口纳入刚提交的文本
+        val committedSentence = bpeSm.uiState.value.composedSentence
+        bpeSm.onSpacePressed()
+        bpeSm.onLetterInput('w')
+        assertEquals(2, host.reads)
+        assertEquals((longCommitted + committedSentence).takeLast(180), bpeEngine.seenOptions.last().contextBeforeCursor)
+
+        // 2. 普通字符模型通过状态机打字：仍保持 30 字符上下文窗口
+        host.clearComposing()
+        host.committedPrefix = longCommitted
+        host.reads = 0
+        val fakeCharReranker = object : NeuralSentenceReranker {
+            override val isReady: Boolean = true
+            override val activeModelName: String = "FakeBaseGpt2"
+            override val isBpeV3: Boolean = false
+            override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray? = null
+        }
+        val charEngine = RecordingEngine(NovaSentenceEngine(store, fakeCharReranker))
+        assertEquals(30, charEngine.preferredContextChars)
+
+        val charSm = NovaImeStateMachine(charEngine, host, enableAsyncNeuralRefine = false)
+        for (ch in "nihao") {
+            charSm.onLetterInput(ch)
+        }
+        assertEquals(1, host.reads)
+        assertEquals(30, lastRequestedMaxChars)
+        assertEquals(expected30, charEngine.seenOptions.last().contextBeforeCursor)
+        assertTrue(charEngine.seenOptions.all { it.contextBeforeCursor == expected30 })
     }
 
     @Test

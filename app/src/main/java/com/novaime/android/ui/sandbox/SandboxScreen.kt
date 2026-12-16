@@ -188,6 +188,10 @@ fun SandboxScreen(
                 pushLog("空格滑行移光标：${if (deltaChars > 0) "+$deltaChars" else "$deltaChars"}")
             }
 
+            override fun getTextBeforeCursor(maxChars: Int): String {
+                return embeddedCommittedText.takeLast(maxChars)
+            }
+
             override fun performEditorAction(action: ImeActionType) {
                 embeddedCommittedText += "\n"
             }

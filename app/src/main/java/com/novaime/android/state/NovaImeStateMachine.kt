@@ -158,11 +158,12 @@ class NovaImeStateMachine(
     private fun currentEngineOptions(contextBefore: String = ""): EngineOptions {
         val s = settingsProvider()
         val state = _uiState.value
+        val contextWindowChars = engine.preferredContextChars.coerceAtLeast(DEFAULT_CONTEXT_CHARS)
         val ctx = when {
             contextBefore.isNotEmpty() -> contextBefore
             !state.hasComposingContent || cachedContextBeforeCursor == null -> {
                 val hostText = runCatching {
-                    hostPort.getTextBeforeCursor(ENGINE_CONTEXT_CHARS + state.composedSentence.length)
+                    hostPort.getTextBeforeCursor(contextWindowChars + state.composedSentence.length)
                 }.getOrDefault("")
                 val composed = state.composedSentence
                 // 兜底：某些宿主/测试桩不会把组合文本从 getTextBeforeCursor 中剔除。
@@ -171,7 +172,7 @@ class NovaImeStateMachine(
                 } else {
                     hostText
                 }
-                committed.takeLast(ENGINE_CONTEXT_CHARS).also { cachedContextBeforeCursor = it }
+                committed.takeLast(contextWindowChars).also { cachedContextBeforeCursor = it }
             }
 
             else -> cachedContextBeforeCursor!!
@@ -195,6 +196,7 @@ class NovaImeStateMachine(
         isPasswordField: Boolean = false
     ) {
         cancelPendingNeuralRefine()
+        cachedContextBeforeCursor = null
         engine.resetSession()
         isPasswordFieldSession = isPasswordField
         val settings = settingsProvider()
@@ -260,6 +262,7 @@ class NovaImeStateMachine(
             hostPort.clearComposing()
         }
         engine.resetSession()
+        cachedContextBeforeCursor = null
         _uiState.update {
             it.copy(
                 rawInput = "",
@@ -934,6 +937,7 @@ class NovaImeStateMachine(
             }
         }
         engine.resetSession()
+        cachedContextBeforeCursor = null
         _uiState.update {
             it.copy(
                 rawInput = "",
@@ -958,7 +962,7 @@ class NovaImeStateMachine(
     }
 
     private companion object {
-        /** 与电脑端 `nova_lm/context: 30` 对齐的上下文字符数。 */
-        const val ENGINE_CONTEXT_CHARS = 30
+        /** 默认上下文字符数下限，与电脑端 `nova_lm/context: 30` 对齐；`bpe_v3` 由 `engine.preferredContextChars` 动态扩展至 180。 */
+        const val DEFAULT_CONTEXT_CHARS = 30
     }
 }

@@ -8,7 +8,12 @@ import com.novaime.android.engine.NeuralSentenceReranker
 import com.novaime.android.engine.NovaLexiconStore
 import com.novaime.android.engine.NovaSentenceEngine
 import com.novaime.android.engine.UserLearningStore
+import com.novaime.android.model.Chunk
+import com.novaime.android.model.ImeActionType
+import com.novaime.android.settings.NovaSettings
 import com.novaime.android.settings.PinyinScheme
+import com.novaime.android.state.ImeHostPort
+import com.novaime.android.state.NovaImeStateMachine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -493,6 +498,79 @@ class HostNeuralBenchmarkTest {
                 incTypingMs += (System.nanoTime() - t0) / 1_000_000
                 if (actual == case.expected) incTypingCorrect++ else incFails.add("${case.input}: expected=${case.expected} actual=$actual")
             }
+
+            // 7. End-to-end NovaImeStateMachine long-context (>30 chars, up to 180 chars) verification:
+            //    Ensures the state machine actually requests & caches up to 180 committed chars for bpe_v3
+            //    without duplicating composing preedit or truncating to 30 chars.
+            val longCommittedCtx =
+                "设计师刚刚发来了最新一版的宣传海报图片文件，要求我重点核对一下整张海报的配色方案、图层透明度、文字排版比例和底部留白细节，目前大部分元素已经确认完毕，接下来还需要继续逐项复核剩余的视觉元素。"
+            assertTrue("Expected > 60 chars context, got ${longCommittedCtx.length}", longCommittedCtx.length > 60)
+            var stateMachineHostReads = 0
+            var stateMachineMaxCharsRequested = 0
+            val smHost = object : ImeHostPort {
+                private var composing = ""
+                override fun setComposingChunks(chunks: List<Chunk>, enableSpans: Boolean) {
+                    composing = chunks.joinToString("") { it.text }
+                }
+                override fun clearComposing() { composing = "" }
+                override fun commitText(text: String) { composing = "" }
+                override fun getTextBeforeCursor(maxChars: Int): String {
+                    stateMachineHostReads++
+                    stateMachineMaxCharsRequested = maxChars
+                    return (longCommittedCtx + composing).takeLast(maxChars)
+                }
+                override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) = Unit
+                override fun moveCursorBy(deltaChars: Int) = Unit
+                override fun performEditorAction(action: ImeActionType) = Unit
+                override fun requestHideKeyboard() = Unit
+            }
+            val smOptionsSeen = ArrayList<EngineOptions>()
+            val recordingBpeEngine = object : com.novaime.android.engine.NovaEngineBridge by bpeEngine {
+                override fun decodeSentence(
+                    rawInput: String,
+                    previousChunks: List<Chunk>,
+                    options: EngineOptions
+                ): com.novaime.android.engine.DecodeResult {
+                    smOptionsSeen.add(options)
+                    return bpeEngine.decodeSentence(rawInput, previousChunks, options)
+                }
+            }
+            val smStateMachine = NovaImeStateMachine(
+                engine = recordingBpeEngine,
+                hostPort = smHost,
+                settingsProvider = { NovaSettings(pinyinScheme = PinyinScheme.FULL_PINYIN) },
+                enableAsyncNeuralRefine = false
+            )
+            for (ch in "woxuyaojianchabeijing") {
+                smStateMachine.onLetterInput(ch)
+            }
+            assertEquals("State machine must read host context only once per composition", 1, stateMachineHostReads)
+            assertTrue(
+                "State machine must request >= 180 chars for bpe_v3, requested=$stateMachineMaxCharsRequested",
+                stateMachineMaxCharsRequested >= 180
+            )
+            val smCapturedOptions = smOptionsSeen.last()
+            assertEquals(
+                "State machine must preserve full committed context up to 180 chars for bpe_v3",
+                longCommittedCtx.takeLast(180),
+                smCapturedOptions.contextBeforeCursor
+            )
+            assertTrue(
+                "Context must remain identical across every keystroke in composition",
+                smOptionsSeen.all { it.contextBeforeCursor == smCapturedOptions.contextBeforeCursor }
+            )
+            val smStage1 = smStateMachine.uiState.value
+            val smRefined = bpeEngine.refineWithNeuralLm(
+                smStage1.rawInput,
+                smStage1.chunks,
+                smCapturedOptions
+            )
+            val smFinalText = (smRefined?.chunks ?: smStage1.chunks).joinToString("") { it.text }
+            assertEquals(
+                "Expected long-context (>30 chars) bpe_v3 via state machine to resolve '背景', got '$smFinalText'",
+                "我需要检查背景",
+                smFinalText
+            )
 
             println(
                 "HOST_BPE_V3_COMPARE tier=$tierName cap=${tier.kvCacheCap} " +

@@ -62,6 +62,13 @@ interface NovaEngineBridge {
     val engineName: String
 
     /**
+     * 当前活跃语言模型期望的已上屏上文字符数（普通字符模型与桌面端 `nova_lm/context: 30` 对齐，
+     * 通用 BPE `bpe_v3` 与桌面端 `nova_lm.cc:prepare()` 的 180 字符窗口对齐）。
+     */
+    val preferredContextChars: Int
+        get() = 30
+
+    /**
      * 对当前完整原始字母流执行 Stage-1 极速整句解码（< 2ms，不阻塞按键主线程）。
      */
     fun decodeSentence(
