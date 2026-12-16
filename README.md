@@ -6,7 +6,7 @@
 
 - **本地整句神经推理（离线即用）**
   - 内置基础模型 **Nova-1（GPT-2，111 MB）** + `charmap.tsv` 字符级前缀树增量 KV-Cache Beam Search，离线即可获得高精度中文整句输出；
-  - 支持在设置中按需下载官方 **Nova-1 Lite（63 MB）**、**Nova-1 Large（Qwen3，290 MB）**、**Nova-1 Ultra（Qwen3，880 MB）** `.novaplugin` 模型包（支持存储/内存准入检查、单遍真流式解压与 SHA-256 校验）；
+  - 支持在设置中按需下载官方 **Nova-1 Lite（63 MB）**、**Nova-1 Large（Qwen3，290 MB）**、**Nova-1 Ultra（Qwen3，880 MB）** `.novaplugin` 模型包（支持存储/内存准入检查、单遍真流式解压与 SHA-256 校验）；Large / Ultra 在原生层直接运行与电脑端同源的通用 BPE（`bpe_v3`）音节同步多 token 束搜索与词库跳转；
   - 搭配 191k 万象+Nova 词库、35k Bigram 与本地持久化词库自学习；
   - **与电脑端一致的 2 音节记忆窗口 + 抗抖动滞回**：连续打字时只固定距句尾至少 2 个音节的已精排前文，最后 2 个音节仍允许 Stage-1/Stage-2 重新切分；退格或选词后完整重解，避免早期切分错误被永久冻结。
 - **44dp 单行「待输出区」与原地变形纠错**
@@ -26,7 +26,7 @@
 
 ## 直接安装使用
 
-前往本仓库的 [Releases](../../releases) 页面下载最新的 `nova-ime-v0.7.3-arm64.apk`（适用于所有 64 位 ARM Android 8.0+ 手机，已内置基础 GPT-2 模型，原生库全面支持 Android 15/16 **16 KB 内存页对齐**，并在运行时自动区分 ARMv8.2+ dotprod/fp16 与 ARMv8.0 基线库）。
+前往本仓库的 [Releases](../../releases) 页面下载最新的 `nova-ime-v0.7.4-arm64.apk`（适用于所有 64 位 ARM Android 8.0+ 手机，已内置基础 GPT-2 模型，原生库全面支持 Android 15/16 **16 KB 内存页对齐**，并在运行时自动区分 ARMv8.2+ dotprod/fp16 与 ARMv8.0 基线库）。
 
 ## 从源码构建
 
@@ -51,11 +51,13 @@ chmod +x scripts/prepare_deps.sh
 
 ```bash
 ./scripts/build_host_benchmark.sh
-# 使用脚本输出的 NOVA_HOST_LIB 路径运行
-NOVA_HOST_LIB=/path/to/libnova_host_jni.so ./gradlew testDebugUnitTest \
-  --tests 'com.novaime.android.HostNeuralBenchmarkTest'
+# 可选：指定 Qwen3 Large / Ultra 模型路径启用 bpe_v3 对比回放
+NOVA_HOST_LIB=/path/to/libnova_host_jni.so \
+NOVA_BPE_LARGE_MODEL=/path/to/large/model.gguf \
+NOVA_BPE_ULTRA_MODEL=/path/to/ultra/model.gguf \
+./gradlew testDebugUnitTest --tests 'com.novaime.android.HostNeuralBenchmarkTest'
 ```
-该测试默认会被跳过，只有设置 `NOVA_HOST_LIB` 并准备好内置 `gpt2.gguf` 时才启用。
+该测试默认会被跳过，只有设置 `NOVA_HOST_LIB` 时才启用（内置 `gpt2.gguf` 自动参与回放，Large/Ultra 路径存在时自动执行 `bpe_v3` 对比回放）。
 
 ## 致谢与许可
 

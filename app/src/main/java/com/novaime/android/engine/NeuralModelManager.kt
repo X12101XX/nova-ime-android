@@ -40,7 +40,8 @@ enum class NeuralModelTier(
     val expectedArchiveBytes: Long,
     val requiredDiskBytes: Long,
     val minRamMb: Long,
-    val expectedArchiveSha256: String?
+    val expectedArchiveSha256: String?,
+    val kvCacheCap: Int
 ) {
     BASE_GPT2(
         id = "base_gpt2",
@@ -53,7 +54,8 @@ enum class NeuralModelTier(
         expectedArchiveBytes = 116_198_144L,
         requiredDiskBytes = 140L * 1024 * 1024,
         minRamMb = 1536L,
-        expectedArchiveSha256 = null
+        expectedArchiveSha256 = null,
+        kvCacheCap = 2048
     ),
     LITE_GPT2(
         id = "nova_1_lite",
@@ -66,7 +68,8 @@ enum class NeuralModelTier(
         expectedArchiveBytes = 63_328_108L,
         requiredDiskBytes = 96L * 1024 * 1024,
         minRamMb = 1024L,
-        expectedArchiveSha256 = "a40a601db4da9eb63765c602923c8cc4dd00fbb4171413890bc9de6859d95206"
+        expectedArchiveSha256 = "a40a601db4da9eb63765c602923c8cc4dd00fbb4171413890bc9de6859d95206",
+        kvCacheCap = 2048
     ),
     LARGE_QWEN3(
         id = "nova_1_large",
@@ -79,7 +82,8 @@ enum class NeuralModelTier(
         expectedArchiveBytes = 297_611_549L,
         requiredDiskBytes = 380L * 1024 * 1024,
         minRamMb = 3584L,
-        expectedArchiveSha256 = "31f9a395276a2541218f6f3d9f4e6c9b80dd7e5e945b8758301cd3f5a2378539"
+        expectedArchiveSha256 = "31f9a395276a2541218f6f3d9f4e6c9b80dd7e5e945b8758301cd3f5a2378539",
+        kvCacheCap = 3072
     ),
     ULTRA_QWEN3(
         id = "nova_1_ultra",
@@ -92,7 +96,8 @@ enum class NeuralModelTier(
         expectedArchiveBytes = 909_271_429L,
         requiredDiskBytes = 1_100L * 1024 * 1024,
         minRamMb = 5632L,
-        expectedArchiveSha256 = "a6ae91b05486ffee74a652395c7b42202cdce0734259e37e2658476128088629"
+        expectedArchiveSha256 = "a6ae91b05486ffee74a652395c7b42202cdce0734259e37e2658476128088629",
+        kvCacheCap = 4096
     )
 }
 
@@ -346,11 +351,16 @@ class NeuralModelManager private constructor(context: Context) {
 
         val charmapFile = extractBundledTextAssetIfNeeded("charmap.tsv", minBytes = 10_000L)
         val rareFile = extractBundledTextAssetIfNeeded("nova_rare.txt", minBytes = 50_000L)
+        val lexiconFile = extractBundledTextAssetIfNeeded("nova_lexicon.txt", minBytes = 1_000_000L)
+        val wordReadingsFile = extractBundledTextAssetIfNeeded("nova_word_readings.txt", minBytes = 500_000L)
         val ok = neuralLm.loadModel(
             modelFile = targetFile,
             charmapFile = charmapFile,
             displayName = "${effectiveTier.id}:${effectiveTier.title}",
-            rareFile = rareFile
+            rareFile = rareFile,
+            lexiconFile = lexiconFile,
+            wordReadingsFile = wordReadingsFile,
+            cap = effectiveTier.kvCacheCap
         )
         val variantTag = NativeNeuralLm.activeNativeVariant
         _status.value = _status.value.copy(
