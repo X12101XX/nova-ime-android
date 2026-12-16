@@ -1,10 +1,12 @@
 package com.novaime.android.engine
 
+import java.io.File
+
 /**
  * Host-JVM test bridge to the Android JNI implementation compiled for the host.
  *
  * The native symbols are renamed (`HostNativeNeuralLm`) by the optional host benchmark build;
- * production code uses [NativeNeuralLm]. This file is only used by the gated host benchmark test.
+ * production code uses [NativeNeuralLm]. This file is only used by host replay/benchmark tests.
  */
 internal class HostNativeNeuralLm {
     private var handle: Long = 0L
@@ -12,9 +14,39 @@ internal class HostNativeNeuralLm {
     val isReady: Boolean
         get() = handle != 0L
 
-    fun load(modelFile: java.io.File, charmapFile: java.io.File, rareFile: java.io.File, threads: Int, cap: Int): Boolean {
-        handle = nativeLoad(modelFile.absolutePath, charmapFile.absolutePath, rareFile.absolutePath, threads, cap)
-        return handle != 0L
+    var isBpeV3: Boolean = false
+        private set
+
+    var handlesWordReadingPenalty: Boolean = false
+        private set
+
+    fun load(
+        modelFile: File,
+        charmapFile: File,
+        rareFile: File,
+        lexiconFile: File? = null,
+        wordReadingsFile: File? = null,
+        threads: Int = 4,
+        cap: Int = 2048
+    ): Boolean {
+        close()
+        val lexPath = lexiconFile?.takeIf { it.isFile }?.absolutePath.orEmpty()
+        val wrPath = wordReadingsFile?.takeIf { it.isFile }?.absolutePath.orEmpty()
+        handle = nativeLoad(
+            modelFile.absolutePath,
+            charmapFile.absolutePath,
+            rareFile.absolutePath,
+            lexPath,
+            wrPath,
+            threads,
+            cap
+        )
+        if (handle != 0L) {
+            isBpeV3 = nativeIsBpeV3(handle)
+            handlesWordReadingPenalty = lexPath.isNotEmpty() && wrPath.isNotEmpty()
+            return true
+        }
+        return false
     }
 
     fun beamDecodeWithCandidates(
@@ -43,14 +75,30 @@ internal class HostNativeNeuralLm {
         return out.ifEmpty { null }
     }
 
+    fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray? {
+        if (handle == 0L || candidates.isEmpty()) return null
+        return nativeScoreCandidates(handle, contextBefore, candidates.toTypedArray())
+    }
+
     fun close() {
+        isBpeV3 = false
+        handlesWordReadingPenalty = false
         if (handle != 0L) {
             nativeDestroy(handle)
             handle = 0L
         }
     }
 
-    private external fun nativeLoad(modelPath: String, charmapPath: String, rarePath: String, threads: Int, cap: Int): Long
+    private external fun nativeLoad(
+        modelPath: String,
+        charmapPath: String,
+        rarePath: String,
+        lexiconPath: String,
+        wordReadingsPath: String,
+        threads: Int,
+        cap: Int
+    ): Long
+    private external fun nativeIsBpeV3(handle: Long): Boolean
     private external fun nativeBeamDecodeWithCandidates(
         handle: Long,
         contextBefore: String,
@@ -59,6 +107,11 @@ internal class HostNativeNeuralLm {
         extraCandidates: Array<String>,
         beamWidth: Int
     ): Array<String>?
+    private external fun nativeScoreCandidates(
+        handle: Long,
+        contextBefore: String,
+        candidates: Array<String>
+    ): FloatArray?
     private external fun nativeDestroy(handle: Long)
 
     companion object {

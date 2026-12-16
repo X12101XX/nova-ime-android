@@ -635,4 +635,102 @@ class NovaSentenceEngineTest {
         val midRefined = deEngine.refineWithNeuralLm(midDe.rawInput, midDe.chunks, zrm)!!
         assertEquals("跑得很快", midRefined.chunks.joinToString("") { it.text })
     }
+
+    @Test
+    fun bpeV3EngineRoutingContextWindowTierCapsAndNoDoubleWordPenalty() {
+        val zrm = EngineOptions(PinyinScheme.ZRM_SHUANGPIN)
+        val fp = EngineOptions(PinyinScheme.FULL_PINYIN)
+
+        // 1. 验证各模型档位 KV Cache 容量配置（Base/Lite=2048, Large=3072, Ultra=4096）
+        assertEquals(2048, com.novaime.android.engine.NeuralModelTier.BASE_GPT2.kvCacheCap)
+        assertEquals(2048, com.novaime.android.engine.NeuralModelTier.LITE_GPT2.kvCacheCap)
+        assertEquals(3072, com.novaime.android.engine.NeuralModelTier.LARGE_QWEN3.kvCacheCap)
+        assertEquals(4096, com.novaime.android.engine.NeuralModelTier.ULTRA_QWEN3.kvCacheCap)
+
+        // 2. 通用回退路径（scoreCandidates）上下文截断长度对齐桌面端 30 字符（不再是 20 字符）
+        val longContext = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十" // 30 chars
+        val longerContext = "零零零零零" + longContext // 35 chars
+        var capturedFallbackCtx = ""
+        val fallbackReranker = object : NeuralSentenceReranker {
+            override val isReady: Boolean = true
+            override val activeModelName: String = "HybridFallback"
+            override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray {
+                capturedFallbackCtx = contextBefore
+                return FloatArray(candidates.size) { -it.toFloat() }
+            }
+        }
+        val fallbackEngine = NovaSentenceEngine(store, fallbackReranker)
+        val fbStage1 = fallbackEngine.decodeSentence("woxiangqubeijing", emptyList(), fp)
+        fallbackEngine.refineWithNeuralLm(
+            fbStage1.rawInput,
+            fbStage1.chunks,
+            EngineOptions(PinyinScheme.FULL_PINYIN, contextBeforeCursor = longerContext)
+        )
+        assertEquals(30, capturedFallbackCtx.length)
+        assertEquals(longContext, capturedFallbackCtx)
+
+        // 3. bpe_v3 路径验证：
+        //    - 上下文窗口 180 字符、beamWidth = 12
+        //    - handlesWordReadingPenalty=true 时 Kotlin 不再叠加二次 -20 罚分
+        //    - bpe_v3 信任句尾词级搜索结果（不触发字符级 tail_real_word_guard），但句末 de 仍暂保「的」
+        val ctx120 = "今天在办公室讨论方案和代码细节".repeat(8) // 120 chars
+        var capturedBpeCtx = ""
+        var capturedBeamWidth = -1
+        val bpeV3Fake = object : NeuralSentenceReranker {
+            override val isReady: Boolean = true
+            override val activeModelName: String = "FakeBpeV3Large"
+            override val isBpeV3: Boolean = true
+            override val handlesWordReadingPenalty: Boolean = true
+
+            override fun beamDecodeWithCandidates(
+                contextBefore: String,
+                zrmCodes: List<String>,
+                lockedChars: List<String>,
+                extraCandidates: List<String>,
+                beamWidth: Int
+            ): List<NeuralBeamHypothesis> {
+                capturedBpeCtx = contextBefore
+                capturedBeamWidth = beamWidth
+                return when (zrmCodes) {
+                    // 句尾「资料时」vs 词库真词「资料室」：bpe_v3 应直接采纳模型胜出句
+                    listOf("zi", "lc", "ui") -> listOf(
+                        NeuralBeamHypothesis("资料时", -5.0f),
+                        NeuralBeamHypothesis("资料室", -6.2f)
+                    )
+                    // 句末 de：bpe_v3 仍暂保「的」
+                    listOf("wo", "pk", "de") -> listOf(
+                        NeuralBeamHypothesis("我跑得", -4.0f),
+                        NeuralBeamHypothesis("我跑的", -4.5f)
+                    )
+                    // 原生层已计算多音词罚分，Kotlin 不应再对原生胜出句二次扣 -20 导致反转
+                    listOf("lu", "ji", "de") -> listOf(
+                        NeuralBeamHypothesis("六级的", -5.0f),
+                        NeuralBeamHypothesis("路基的", -10.0f)
+                    )
+                    else -> emptyList()
+                }
+            }
+
+            override fun scoreCandidates(contextBefore: String, candidates: List<String>): FloatArray? = null
+        }
+
+        val bpeEngine = NovaSentenceEngine(store, bpeV3Fake)
+        val tailS1 = bpeEngine.decodeSentence("zilcui", emptyList(), zrm)
+        val tailRefined = bpeEngine.refineWithNeuralLm(
+            tailS1.rawInput,
+            tailS1.chunks,
+            EngineOptions(PinyinScheme.ZRM_SHUANGPIN, contextBeforeCursor = ctx120)
+        )!!
+        assertEquals(ctx120, capturedBpeCtx)
+        assertEquals(12, capturedBeamWidth)
+        assertEquals("资料时", tailRefined.chunks.joinToString("") { it.text })
+
+        val deS1 = bpeEngine.decodeSentence("wopkde", emptyList(), zrm)
+        val deRefined = bpeEngine.refineWithNeuralLm(deS1.rawInput, deS1.chunks, zrm)
+        assertEquals("我跑的", (deRefined?.chunks ?: deS1.chunks).joinToString("") { it.text })
+
+        val noDoublePenS1 = bpeEngine.decodeSentence("lujide", emptyList(), zrm)
+        val noDoublePenRefined = bpeEngine.refineWithNeuralLm(noDoublePenS1.rawInput, noDoublePenS1.chunks, zrm)!!
+        assertEquals("六级的", noDoublePenRefined.chunks.joinToString("") { it.text })
+    }
 }
